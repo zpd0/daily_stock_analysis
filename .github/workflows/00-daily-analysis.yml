@@ -61,6 +61,14 @@ jobs:
         run: |
           mkdir -p data logs reports
       
+      - name: 载入新闻情报
+        if: ${{ vars.INTEL_INGEST_ENABLED != 'false' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          INTEL_BUNDLE: ${{ secrets.INTEL_BUNDLE }}
+          INTEL_MAX_AGE_HOURS: ${{ vars.INTEL_MAX_AGE_HOURS || '24' }}
+        run: python -I intel/ingest.py
       - name: 执行股票分析
         env:
           # ==========================================
