@@ -74,7 +74,7 @@ def main(env=None, repo_factory=None, out=print) -> int:
         out(f"[Intel] bundle collected_at={bundle['collected_at']} age={age_hours:.1f}h "
             f"items={len(rows)} written={written}")
     except Exception as exc:   # never fail the analysis because of the news
-        out(f"[Intel] ingest failed, analysis continues ({type(exc).__name__})")
+        out(f"[Intel] ingest failed, analysis continues ({type(exc).__name__}: {str(exc)[:160]})")
     return 0
 
 
