@@ -28,10 +28,11 @@ from typing import List, Dict, Any, Optional, Tuple, Callable
 import pandas as pd
 
 from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Config
+from src.analysis_memory_prompt import build_analysis_memory_section
 from src.storage import get_db
 from data_provider import DataFetcherManager
 from data_provider.base import is_bse_code, normalize_stock_code
-from data_provider.realtime_types import ChipDistribution
+from data_provider.realtime_types import ChipDistribution, RealtimeSource, safe_float
 from src.analyzer import (
     GeminiAnalyzer,
     AnalysisResult,
@@ -64,10 +65,13 @@ from src.agent.final_explanation import (
     capture_pipeline_action_adjustment,
 )
 from src.agent.news_evidence import (
+    CapturedNewsResponse,
     activate_news_evidence_scope,
     get_current_news_evidence,
     reset_news_evidence_scope,
 )
+from src.agent.stock_scope import sanitize_portfolio_context_for_llm
+from src.services.stock_code_utils import resolve_daily_stock_identity
 from src.services.empty_news import news_evidence_present
 from src.formatters import strip_hidden_markdown_metadata
 from src.phase_decision_guardrail import apply_phase_decision_guardrails
@@ -102,7 +106,7 @@ from src.services.decision_signal_extractor import (
     extract_and_persist_from_analysis_result,
     resolve_decision_signal_action_fields,
 )
-from src.services.stock_list_parser import AnalysisTarget, ParseStatus
+from src.services.stock_list_parser import AnalysisTarget, ParseStatus, parse_analysis_target
 from src.services.decision_signal_summary import summarize_decision_signal
 from src.core.stock_execution_context import (
     StockCancellationToken,
@@ -110,7 +114,11 @@ from src.core.stock_execution_context import (
     set_current_stock_cancellation,
 )
 from src.enums import ReportType
-from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+from src.stock_analyzer import (
+    StockTrendAnalyzer,
+    TrendAnalysisResult,
+    is_trend_result_populated,
+)
 from src.core.trading_calendar import (
     build_market_phase_context,
     get_effective_trading_date,
@@ -123,6 +131,41 @@ from bot.models import BotMessage
 
 
 logger = logging.getLogger(__name__)
+
+_CN_SHARES_PER_LOT = 100
+_CN_DAILY_SHARE_SOURCES = frozenset({"TushareFetcher", "TencentFetcher", "YfinanceFetcher"})
+
+
+def _cn_daily_volume_in_shares(bar: dict[str, Any]) -> float | None:
+    """Resolve persisted daily volume units for a Tencent quote overlay."""
+    volume = safe_float(bar.get("volume"))
+    if volume is None or not math.isfinite(volume) or volume < 0:
+        return None
+    if volume == 0:
+        return 0.0
+    source = bar.get("data_source") or bar.get("dataSource")
+    if source == "EfinanceFetcher":
+        return volume * _CN_SHARES_PER_LOT
+    if source in _CN_DAILY_SHARE_SOURCES:
+        return volume
+
+    # AkShare stores Eastmoney and Sina bars under the same source name.
+    # Accept only the unit that makes turnover per share consistent with the bar.
+    amount, low, high = (safe_float(bar.get(field)) for field in ("amount", "low", "high"))
+    if (
+        amount is None or not math.isfinite(amount) or amount <= 0
+        or low is None or not math.isfinite(low) or low <= 0
+        or high is None or not math.isfinite(high) or high < low
+    ):
+        return None
+    price_per_raw_unit = amount / volume
+    min_price, max_price = low * 0.99, high * 1.01
+    fits_shares = min_price <= price_per_raw_unit <= max_price
+    lot_price = price_per_raw_unit / _CN_SHARES_PER_LOT
+    fits_lots = min_price <= lot_price <= max_price
+    if fits_shares == fits_lots:
+        return None
+    return volume if fits_shares else volume * _CN_SHARES_PER_LOT
 
 
 class _DaemonThreadStockExecutor:
@@ -395,6 +438,7 @@ def _symbol_scope_lookup_values(code: str, market: str) -> List[str]:
     add_case_variants(f"{exchange}.{normalized}")
     add_case_variants(f"{normalized}.{exchange}")
     if exchange == "SH":
+        add_case_variants(f"SS{normalized}")
         add_case_variants(f"SS.{normalized}")
         add_case_variants(f"{normalized}.SS")
     return values
@@ -458,7 +502,10 @@ class StockAnalysisPipeline:
         self.fetcher_manager = DataFetcherManager()
         # 不再单独创建 akshare_fetcher，统一使用 fetcher_manager 获取增强数据
         self.trend_analyzer = StockTrendAnalyzer()  # 技术分析器
-        self.analyzer = GeminiAnalyzer(config=self.config, skills=self.analysis_skills)
+        self.analyzer = GeminiAnalyzer(
+            config=self.config,
+            skills=self._resolve_effective_request_skills(),
+        )
         self.notifier = NotificationService(source_message=source_message)
         self.market_structure_service = MarketStructureService(fetcher_manager=self.fetcher_manager)
         self.market_hotspot_service: Optional[MarketHotspotService] = None
@@ -637,6 +684,9 @@ class StockAnalysisPipeline:
         query_id: str,
         current_time: Optional[datetime] = None,
         analysis_target: Optional[AnalysisTarget] = None,
+        *,
+        portfolio_context: Optional[Dict[str, Any]] = None,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         分析单只股票（增强版：含量比、换手率、筹码分析、多维度情报）
@@ -663,7 +713,8 @@ class StockAnalysisPipeline:
         try:
             if _is_current_stock_cancelled():
                 return None
-            portfolio_context = getattr(self, "portfolio_context", None)
+            if not isinstance(portfolio_context, dict):
+                portfolio_context = getattr(self, "portfolio_context", None)
             if not isinstance(portfolio_context, dict):
                 portfolio_context = None
             is_index = (
@@ -774,22 +825,39 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) failed to fetch chip distribution: {e}")
 
-            # If agent mode is explicitly enabled, or specific agent skills are configured, use the Agent analysis pipeline.
-            # NOTE: use config.agent_mode (explicit opt-in) instead of
-            # config.is_agent_available() so that users who only configured an
-            # API Key for the traditional analysis path are not silently
-            # switched to Agent mode (which is slower and more expensive).
+            # If agent mode is explicitly enabled, or specific agent skills are configured
+            # AND an Agent-safe tool-calling route is available (not explicitly disabled via
+            # AGENT_MODE=false and not generation-only / Hermes-only), use the Agent pipeline.
+            # Otherwise stay on the standard GeminiAnalyzer path, which also injects the
+            # validated skill prompt instructions without requiring tool-calling support.
             use_agent = getattr(self.config, 'agent_mode', False)
             if not use_agent:
-                if self.analysis_skills:
-                    use_agent = True
-                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to request skills: {self.analysis_skills}")
+                validated_request_skills = self._resolve_validated_request_skills(include_all=True)
+                if validated_request_skills:
+                    if self._can_auto_enable_agent():
+                        use_agent = True
+                        logger.info(
+                            f"{log_stock_name}({code}) Auto-enabled agent mode due to request skills: {validated_request_skills}"
+                        )
+                    else:
+                        logger.info(
+                            f"{log_stock_name}({code}) Keeping standard generation path for request skills "
+                            f"{validated_request_skills} because Agent mode is unavailable or explicitly disabled"
+                        )
             if not use_agent:
                 # Auto-enable agent mode when specific skills are configured (e.g., scheduled task with strategy)
                 configured_skills = getattr(self.config, 'agent_skills', [])
                 if configured_skills and configured_skills != ['all']:
-                    use_agent = True
-                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to configured skills: {configured_skills}")
+                    if self._can_auto_enable_agent():
+                        use_agent = True
+                        logger.info(
+                            f"{log_stock_name}({code}) Auto-enabled agent mode due to configured skills: {configured_skills}"
+                        )
+                    else:
+                        logger.info(
+                            f"{log_stock_name}({code}) Keeping standard generation path for configured skills "
+                            f"{configured_skills} because Agent mode is unavailable or explicitly disabled"
+                        )
 
             self._emit_progress(32, f"{stock_name}：正在聚合基本面与趋势数据")
             if _is_current_stock_cancelled():
@@ -866,21 +934,59 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            volume_unverified = False
             try:
+                from src.core.trading_calendar import (
+                    get_exchange_sessions_in_range,
+                    resolve_pattern_closed_through,
+                )
                 from src.services.history_loader import get_frozen_target_date
-                _mkt = get_market_for_stock(normalize_stock_code(code))
+                _mkt = market if market else get_market_for_stock(normalize_stock_code(code))
                 frozen = get_frozen_target_date()
                 end_date = frozen if frozen else get_market_now(_mkt).date()
                 start_date = end_date - timedelta(days=89)  # ~60 trading days for MA60
                 historical_bars = self.db.get_data_range(code, start_date, end_date)
                 if historical_bars:
-                    df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
+                    from src.services.history_loader import cached_daily_frame
+                    historical_df = cached_daily_frame(historical_bars)
+                    closed_through = None
+                    expected_sessions = None
+                    try:
+                        closed_through = resolve_pattern_closed_through(
+                            market_phase_context_dict,
+                            frozen_target=frozen,
+                        )
+                        if closed_through is not None:
+                            expected_sessions = get_exchange_sessions_in_range(
+                                _mkt, start_date, closed_through
+                            )
+                            if not expected_sessions:
+                                # Fail closed when exchange session grid cannot be verified.
+                                closed_through = None
+                                expected_sessions = None
+                    except Exception as cal_exc:
+                        logger.warning(
+                            "%s(%s) candlestick cutoff resolution failed: %s",
+                            log_stock_name,
+                            code,
+                            cal_exc,
+                        )
+                        closed_through = None
+                        expected_sessions = None
+                    df = historical_df
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(
                             df, realtime_quote, code, market=market
                         )
-                    trend_result = self.trend_analyzer.analyze(df, code)
+                    volume_unverified = bool(df.attrs.get("volume_unverified"))
+                    trend_result = self.trend_analyzer.analyze(
+                        df,
+                        code,
+                        pattern_bars=historical_df,
+                        closed_through=closed_through,
+                        expected_sessions=expected_sessions,
+                    )
                     logger.info(
                         f"{log_stock_name}({code}) trend analysis: {trend_result.trend_status.name}, "
                         f"buy_signal={trend_result.buy_signal.name}, score={trend_result.signal_score}"
@@ -900,6 +1006,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    volume_unverified=volume_unverified,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1040,6 +1147,11 @@ class StockAnalysisPipeline:
                     market,
                     target_date=daily_market_target_date,
                     stock_code=code,
+                    cutoff_at=cross_asset_cutoff_at
+                    or self._extract_cross_asset_cutoff(
+                        market_phase_context,
+                        market_phase_context_dict,
+                    ),
                 ),
                 report_language=report_language,
             )
@@ -1094,12 +1206,19 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "litellm_model", None),
                     call_type="analysis",
                 )
+                analysis_memory_section = build_analysis_memory_section(
+                    code,
+                    db=self.db,
+                    report_language=report_language,
+                    exclude_query_id=query_id,
+                )
                 result = self.analyzer.analyze(
                     enhanced_context,
                     news_context=news_context,
                     progress_callback=self._emit_progress,
                     stream_progress_callback=_on_llm_stream,
                     analysis_context_pack_summary=analysis_context_pack_summary,
+                    analysis_memory_section=analysis_memory_section or None,
                 )
                 if _is_current_stock_cancelled():
                     return None
@@ -1159,6 +1278,7 @@ class StockAnalysisPipeline:
 
             # Step 7.7: price_position fallback
             if result:
+                self._attach_candlestick_patterns(result, trend_result)
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
@@ -1374,6 +1494,13 @@ class StockAnalysisPipeline:
             }
             if getattr(trend_result, 'quant_factors', None):
                 enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
+            from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+            normalized_patterns = normalize_candlestick_patterns(
+                getattr(trend_result, 'candlestick_patterns', None)
+            )
+            if normalized_patterns:
+                enhanced['trend_analysis']['candlestick_patterns'] = normalized_patterns
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
@@ -1396,16 +1523,12 @@ class StockAnalysisPipeline:
                 )
                 session_date = str(phase_ctx.get('session_date') or market_today)[:10]
                 orig_today_date = str(orig_today.get('date') or '')[:10] if isinstance(orig_today, dict) else ''
-                if (
-                    session_started
-                    and orig_today_date
-                    and orig_today_date < session_date
-                    and self._is_realtime_quote_for_session(
-                        realtime_quote,
-                        session_date=session_date,
-                        market_tz=market_now.tzinfo,
-                    )
-                ):
+                quote_for_session = self._is_realtime_quote_for_session(
+                    realtime_quote,
+                    session_date=session_date if session_started else orig_today_date,
+                    market_tz=market_now.tzinfo,
+                )
+                if session_started and orig_today_date and orig_today_date < session_date and quote_for_session:
                     enhanced['yesterday'] = dict(orig_today)
                     yesterday_close = orig_today.get('close')
                 source = getattr(realtime_quote, 'source', None)
@@ -1483,19 +1606,24 @@ class StockAnalysisPipeline:
                             )
                     except (TypeError, ValueError):
                         pass
-                if vol is not None and enhanced.get('yesterday'):
-                    yest_vol = enhanced['yesterday'].get('volume') if isinstance(
-                        enhanced['yesterday'], dict
-                    ) else None
-                    if yest_vol is not None:
-                        try:
-                            yv = float(yest_vol)
-                            if yv > 0:
-                                enhanced['volume_change_ratio'] = round(
-                                    float(vol) / yv, 2
-                                )
-                        except (TypeError, ValueError):
-                            pass
+                yesterday = enhanced.get('yesterday')
+                tencent_cn = market_code == 'cn' and source_name == RealtimeSource.TENCENT.value
+                if tencent_cn:
+                    enhanced.pop('volume_change_ratio', None)
+                if vol is not None and isinstance(yesterday, dict):
+                    if tencent_cn:
+                        quote_session = session_date if session_started else orig_today_date
+                        yesterday_date = str(yesterday.get('date') or '')[:10]
+                        yv = (
+                            _cn_daily_volume_in_shares(yesterday)
+                            if quote_for_session and yesterday_date and yesterday_date < quote_session
+                            else None
+                        )
+                    else:
+                        yv = safe_float(yesterday.get('volume'))
+                    latest_volume = safe_float(vol)
+                    if yv and yv > 0 and latest_volume is not None:
+                        enhanced['volume_change_ratio'] = round(latest_volume / yv, 2)
 
         # ETF/index flag for analyzer prompt (Fixes #274)
         if get_market_for_stock(context.get('code', '')) == 'au':
@@ -1703,8 +1831,11 @@ class StockAnalysisPipeline:
         code: str,
         min_days: int = 240,
         analysis_target: Optional[AnalysisTarget] = None,
-    ) -> None:
-        """Ensure at least *min_days* of K-line history is in DB for agent tools."""
+    ) -> bool:
+        """Ensure at least *min_days* of K-line history is in DB for agent tools.
+
+        Returns ``True`` when fresh history rows were fetched and persisted.
+        """
         from src.services.history_loader import get_frozen_target_date
 
         target = get_frozen_target_date()
@@ -1716,16 +1847,19 @@ class StockAnalysisPipeline:
         bars = self.db.get_data_range(code, start, target)
         if bars and len(bars) >= min(min_days, 200):
             logger.debug("[%s] Agent history: %d bars in DB, sufficient", code, len(bars))
-            return
+            return False
         try:
             if _is_current_stock_cancelled():
-                return
+                return False
             df, source = self.fetcher_manager.get_daily_data(code, days=min_days)
+            df = self._filter_closed_daily_bars(df, target)
             if not _is_current_stock_cancelled() and df is not None and not df.empty:
                 self.db.save_daily_data(df, code, source)
                 logger.info("[%s] Prefetched %d rows of history for agent (source: %s)", code, len(df), source)
+                return True
         except Exception as e:
             logger.warning("[%s] Agent history prefetch failed: %s", code, e)
+        return False
 
     def _filter_agent_tools_for_index(self, executor: Any) -> Any:
         """Return an executor whose tool registry excludes index-incompatible tools.
@@ -1764,6 +1898,63 @@ class StockAnalysisPipeline:
         executor.tool_registry = filtered
         return executor
 
+    def _can_auto_enable_agent(self) -> bool:
+        """Return whether request/config skills may auto-enable Agent mode.
+
+        Deployments that explicitly disabled Agent mode (``AGENT_MODE=false``)
+        or only provide normal text generation without a usable Agent-safe
+        tool-calling route (e.g. Hermes-only, local CLI generation-only, or
+        stale removed-alias ``AGENT_LITELLM_MODEL`` setups) stay on the
+        standard ``GeminiAnalyzer`` path, which still applies the validated
+        skill prompt instructions.
+        """
+        config = self.config
+        is_available_fn = getattr(config, "is_agent_available", None)
+        if callable(is_available_fn) and not is_available_fn():
+            return False
+
+        agent_mode_explicit = getattr(config, "_agent_mode_explicit", False)
+        if agent_mode_explicit is True and not getattr(config, "agent_mode", False):
+            return False
+
+        has_real_route_attrs = isinstance(config, Config) or isinstance(
+            getattr(config, "litellm_model", None), str
+        )
+        if has_real_route_attrs:
+            from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+
+            return can_auto_enable_agent_for_config(config)
+        return True
+
+    def _resolve_effective_request_skills(self) -> Optional[List[str]]:
+        """Resolve validated request skills for analyzer and Agent prompt selection.
+
+        - ``None`` stays ``None`` (defer to ``config.agent_skills``).
+        - Explicit ``[]`` stays ``[]`` (explicitly clear to built-in default).
+        - Non-empty lists are validated against installed skills; if every
+          requested skill has been removed/uninstalled, return ``None`` so all
+          analysis entrypoints consistently defer to ``config.agent_skills``
+          (falling back to the built-in default only when ``AGENT_SKILLS`` is
+          unset).
+        """
+        if self.analysis_skills is None:
+            return None
+        if len(self.analysis_skills) == 0:
+            return []
+        validated = self._resolve_validated_request_skills(include_all=True)
+        return validated if validated else None
+
+    def _resolve_validated_request_skills(self, *, include_all: bool = False) -> List[str]:
+        """Return deduplicated, installed skill IDs from ``self.analysis_skills``."""
+        if not self.analysis_skills:
+            return []
+        from src.agent.factory import normalize_requested_skill_ids
+
+        validated = normalize_requested_skill_ids(self.config, self.analysis_skills)
+        if include_all:
+            return validated
+        return [skill_id for skill_id in validated if skill_id != "all"]
+
     def _analyze_with_agent(
         self, 
         code: str, 
@@ -1775,6 +1966,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        volume_unverified: bool = False,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -1787,6 +1979,7 @@ class StockAnalysisPipeline:
         """
         try:
             from src.agent.factory import build_agent_executor
+            from src.services.history_loader import agent_volume_scope
             if _is_current_stock_cancelled():
                 return None
             report_language = normalize_report_language(getattr(self.config, "report_language", "zh"))
@@ -1796,9 +1989,10 @@ class StockAnalysisPipeline:
                 and analysis_target.asset_type == ParseStatus.INDEX
             )
 
+            effective_request_skills = self._resolve_effective_request_skills()
             requested_skills = (
-                self.analysis_skills
-                if self.analysis_skills is not None
+                effective_request_skills
+                if effective_request_skills is not None
                 else (getattr(self.config, 'agent_skills', None) or None)
             )
             # Build executor from shared factory (ToolRegistry and SkillManager prototype are cached)
@@ -1817,10 +2011,13 @@ class StockAnalysisPipeline:
                 "report_language": report_language,
                 "fundamental_context": fundamental_context,
             }
-            if isinstance(portfolio_context, dict):
-                initial_context["portfolio_context"] = dict(portfolio_context)
+            sanitized_portfolio_context = sanitize_portfolio_context_for_llm(portfolio_context)
+            if sanitized_portfolio_context is not None:
+                initial_context["portfolio_context"] = sanitized_portfolio_context
             if self.analysis_skills is not None:
-                initial_context["skills"] = self.analysis_skills
+                validated_specialist_skills = self._resolve_validated_request_skills(include_all=False)
+                if validated_specialist_skills:
+                    initial_context["skills"] = validated_specialist_skills
             if market_phase_context is not None:
                 initial_context["market_phase_context"] = market_phase_context
             if isinstance(market_structure_context, dict):
@@ -1835,7 +2032,7 @@ class StockAnalysisPipeline:
                 initial_context["realtime_quote"] = self._safe_to_dict(realtime_quote)
             if chip_data:
                 initial_context["chip_distribution"] = self._safe_to_dict(chip_data)
-            if trend_result:
+            if is_trend_result_populated(trend_result):
                 initial_context["trend_result"] = self._safe_to_dict(trend_result)
 
             # Agent path: inject social sentiment as news_context so both
@@ -1874,14 +2071,92 @@ class StockAnalysisPipeline:
 
             # Issue #1066: ensure deep history is in DB before agent tools run
             if analysis_target is None:
-                self._ensure_agent_history(code)
+                history_backfilled = self._ensure_agent_history(code) is True
             else:
-                self._ensure_agent_history(code, analysis_target=analysis_target)
+                history_backfilled = (
+                    self._ensure_agent_history(code, analysis_target=analysis_target)
+                    is True
+                )
+
+            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
+            if history_backfilled:
+                try:
+                    from src.core.trading_calendar import (
+                        get_exchange_sessions_in_range,
+                        resolve_pattern_closed_through,
+                    )
+                    from src.services.history_loader import get_frozen_target_date
+
+                    frozen = get_frozen_target_date()
+                    end_date = frozen if frozen else get_market_now(market).date()
+                    start_date = end_date - timedelta(days=89)
+                    historical_bars = self.db.get_data_range(code, start_date, end_date)
+                    if historical_bars and len(historical_bars) >= 20:
+                        from src.services.history_loader import cached_daily_frame
+                        historical_df = cached_daily_frame(historical_bars)
+                        closed_through = None
+                        expected_sessions = None
+                        try:
+                            closed_through = resolve_pattern_closed_through(
+                                market_phase_context,
+                                frozen_target=frozen,
+                            )
+                            if closed_through is not None:
+                                expected_sessions = get_exchange_sessions_in_range(
+                                    market, start_date, closed_through
+                                )
+                                if not expected_sessions:
+                                    closed_through = None
+                                    expected_sessions = None
+                        except Exception as cal_exc:
+                            logger.warning(
+                                "%s post-backfill candlestick cutoff failed: %s",
+                                code,
+                                cal_exc,
+                            )
+                            closed_through = None
+                            expected_sessions = None
+                        if not is_trend_result_populated(trend_result):
+                            df = historical_df
+                            if self.config.enable_realtime_quote and realtime_quote:
+                                df = self._augment_historical_with_realtime(
+                                    df, realtime_quote, code, market=market
+                                )
+                            volume_unverified = volume_unverified or bool(df.attrs.get("volume_unverified"))
+                            refreshed_trend = self.trend_analyzer.analyze(
+                                df,
+                                code,
+                                pattern_bars=historical_df,
+                                closed_through=closed_through,
+                                expected_sessions=expected_sessions,
+                            )
+                            if is_trend_result_populated(refreshed_trend):
+                                trend_result = refreshed_trend
+                                initial_context["trend_result"] = self._safe_to_dict(
+                                    refreshed_trend
+                                )
+                        else:
+                            # Backfill widened historical window (e.g., 30 -> 60 bars):
+                            # refresh deterministic candlestick evidence without altering score.
+                            refreshed_patterns = self.trend_analyzer._detect_confirmed_patterns(
+                                historical_df,
+                                pattern_bars=historical_df,
+                                closed_through=closed_through,
+                                expected_sessions=expected_sessions,
+                            )
+                            trend_result.candlestick_patterns = refreshed_patterns
+                            initial_context["trend_result"] = self._safe_to_dict(trend_result)
+                except Exception as e:
+                    logger.warning(
+                        "%s post-backfill trend analysis failed: %s",
+                        code,
+                        e,
+                        exc_info=True,
+                    )
 
             analysis_context = self._load_agent_analysis_context(
                 code, stock_name, analysis_target=analysis_target
             )
-            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
             (
                 analysis_context_pack_summary,
                 analysis_context_pack_overview,
@@ -1922,7 +2197,8 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                agent_result = executor.run(message, context=initial_context)
+                with agent_volume_scope(code, unverified=volume_unverified):
+                    agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
                     success=False,
@@ -1947,9 +2223,12 @@ class StockAnalysisPipeline:
                 query_id,
                 trend_result=trend_result,
             )
+            if result is not None:
+                self._attach_candlestick_patterns(result, trend_result)
 
             # 三态计数取自 Agent 实际消费的搜索工具结果：渠道不可用为 None（未执行
             # 检索），渠道可用则从 0 起步、拿到多少算多少。
+            news_search_limitation = None
             if result is not None and news_evidence is not None:
                 result.news_result_count = news_evidence.resolve(
                     search_available=bool(
@@ -1965,6 +2244,10 @@ class StockAnalysisPipeline:
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
+                if result.news_result_count == 0 and not result.news_evidence_present:
+                    news_search_limitation = news_evidence.empty_search_limitation(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
             record_llm_run(
                 success=bool(result and getattr(result, "success", True)),
                 model=getattr(result, "model_used", None) if result else getattr(agent_result, "model", None),
@@ -2055,6 +2338,7 @@ class StockAnalysisPipeline:
                     result,
                     market_phase_summary=market_phase_summary,
                     analysis_context_pack_overview=analysis_context_pack_overview,
+                    news_search_limitations=[news_search_limitation] if news_search_limitation else [],
                     report_language=getattr(result, "report_language", None)
                     or getattr(self.config, "report_language", "zh"),
                 )
@@ -2150,9 +2434,55 @@ class StockAnalysisPipeline:
 
             resolved_stock_name = result.name if result and result.name else stock_name
 
-            # 保存新闻情报到数据库（Agent 工具结果仅用于 LLM 上下文，未持久化，Fixes #396）
-            # 使用 search_stock_news（与 Agent 工具调用逻辑一致），仅 1 次 API 调用，无额外延迟
-            if self.search_service is not None and self.search_service.is_available:
+            # 保存新闻情报到数据库（仅复用与当前分析标的匹配的 Agent 捕获响应，避免跨标的污染或重复检索）
+            captured_news_responses = (
+                news_evidence.captured_responses if news_evidence is not None else []
+            )
+            matching_news_responses = [
+                captured
+                for captured in captured_news_responses
+                if self._captured_news_matches_subject(
+                    captured,
+                    code=code,
+                    analysis_target=analysis_target,
+                )
+            ]
+            reused_items = 0
+            if matching_news_responses:
+                try:
+                    if _is_current_stock_cancelled():
+                        return None
+                    query_context = self._build_query_context(query_id=query_id)
+                    for captured in matching_news_responses:
+                        if _is_current_stock_cancelled():
+                            return None
+                        captured_response = captured.response
+                        if (
+                            captured_response
+                            and getattr(captured_response, "success", False)
+                            and getattr(captured_response, "results", None)
+                        ):
+                            self.db.save_news_intel(
+                                code=code,
+                                name=resolved_stock_name,
+                                dimension=captured.dimension,
+                                query=getattr(captured_response, "query", "") or "",
+                                response=captured_response,
+                                query_context=query_context,
+                            )
+                            reused_items += len(captured_response.results)
+                    if reused_items:
+                        logger.info(
+                            "[%s] Agent mode: reused %d captured news intelligence items without duplicate search",
+                            code,
+                            reused_items,
+                        )
+                except Exception as e:
+                    logger.warning(f"[{code}] Agent mode failed to persist captured news intelligence: {e}")
+            elif (
+                self.search_service is not None
+                and self.search_service.is_available
+            ):
                 try:
                     if _is_current_stock_cancelled():
                         return None
@@ -2468,25 +2798,43 @@ class StockAnalysisPipeline:
         target_context["daily_market_context"] = safe_context
         target_context["daily_market_context_summary"] = prompt_section
 
+    @staticmethod
+    def _extract_cross_asset_cutoff(
+        market_phase_context: Any,
+        market_phase_context_dict: Any,
+    ) -> Optional[datetime]:
+        """Extract the frozen aware analysis timestamp from the market phase context."""
+        candidate = getattr(market_phase_context, "market_local_time", None)
+        if isinstance(candidate, datetime) and candidate.tzinfo is not None and candidate.utcoffset() is not None:
+            return candidate
+        if isinstance(market_phase_context_dict, dict):
+            raw_time = market_phase_context_dict.get("market_local_time")
+            if isinstance(raw_time, str) and raw_time.strip():
+                text = raw_time.strip()
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                try:
+                    parsed = datetime.fromisoformat(text)
+                except ValueError:
+                    return None
+                if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                    return parsed
+        return None
+
     def _load_cross_asset_context(
         self,
         market: str,
         *,
         target_date: Optional[date] = None,
         stock_code: Optional[str] = None,
+        cutoff_at: Optional[datetime] = None,
     ) -> Optional[CrossAssetContext]:
-        """Load the low-sensitivity cross-asset context (Issue #1910).
+        """Load the low-sensitivity cross-asset context (Issue #1910 / #2823).
 
         Mirrors ``_load_daily_market_context``: strict switch short-circuit +
-        all-swallowing ``try/except`` → ``None``. When the switch is off the
+        all-swallowing ``try/except`` -> ``None``. When the switch is off the
         pipeline performs zero cross-asset work: no fetching, no prompt
         injection.
-
-        Note: the config gate requires the attribute to be explicitly ``True``.
-        With the opt-in default (``cross_asset_context_enabled=False``) an
-        unconfigured deployment has zero cross-asset behaviour; config objects
-        predating the field (legacy snapshots / lightweight test stubs) are
-        treated as disabled as well.
         """
         if getattr(self.config, "cross_asset_context_enabled", None) is not True:
             return None
@@ -2494,11 +2842,14 @@ class StockAnalysisPipeline:
         try:
             trade_date = target_date or date.today()
             service = get_default_cross_asset_context_service()
+            kwargs: Dict[str, Any] = {"config": self.config}
+            if cutoff_at is not None:
+                kwargs["cutoff_at"] = cutoff_at
             return service.get_context(
                 market,
                 trade_date,
                 stock_code,
-                config=self.config,
+                **kwargs,
             )
         except Exception as exc:
             logger.warning("Failed to load cross-asset context, continuing stock analysis: %s", exc, exc_info=True)
@@ -3317,7 +3668,8 @@ class StockAnalysisPipeline:
             return df
         if market is None:
             market = get_market_for_stock(code)
-        market_today = get_market_now(market).date()
+        market_now = get_market_now(market)
+        market_today = market_now.date()
         if market and not is_market_open(market, market_today):
             return df
 
@@ -3335,6 +3687,29 @@ class StockAnalysisPipeline:
         vol = getattr(realtime_quote, 'volume', None) or 0
         amt = getattr(realtime_quote, 'amount', None)
         pct = getattr(realtime_quote, 'change_pct', None)
+
+        source = getattr(realtime_quote, 'source', None)
+        volume_unverified = False
+        if (
+            market == 'cn'
+            and vol
+            and getattr(source, 'value', source) == RealtimeSource.TENCENT.value
+            and {'data_source', 'volume'}.issubset(df.columns)
+        ):
+            # Today's bar will be replaced by the quote. Only normalize the retained history.
+            retained = df.iloc[:-1] if last_date >= market_today else df
+            shares = [_cn_daily_volume_in_shares(bar) for bar in retained.to_dict('records')]
+            volume_unverified = any(volume is None for volume in shares) or not self._is_realtime_quote_for_session(
+                realtime_quote, session_date=market_today.isoformat(), market_tz=market_now.tzinfo,
+            )
+            if volume_unverified:
+                # Preserve price indicators but withhold volume-weighted results for unverified data.
+                df = df.assign(volume=0.0)
+                vol = 0
+            else:
+                if last_date >= market_today:
+                    shares.append(vol)
+                df = df.assign(volume=shares)
 
         if last_date >= market_today:
             # 使用实时收盘价更新最后一行；先复制，避免修改调用方传入的 df。
@@ -3368,6 +3743,8 @@ class StockAnalysisPipeline:
             }
             new_df = pd.DataFrame([new_row])
             df = pd.concat([df, new_df], ignore_index=True)
+        if volume_unverified:
+            df.attrs["volume_unverified"] = True
         return df
 
     def _build_context_snapshot(
@@ -3746,6 +4123,21 @@ class StockAnalysisPipeline:
             return "", None
 
     @staticmethod
+    def _attach_candlestick_patterns(result: Any, trend_result: Any) -> None:
+        """Attach validated deterministic candlestick patterns from a populated trend result."""
+        from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+        if result is None:
+            return
+        if is_trend_result_populated(trend_result):
+            patterns = normalize_candlestick_patterns(
+                getattr(trend_result, "candlestick_patterns", None)
+            )
+        else:
+            patterns = []
+        result.candlestick_patterns = patterns
+
+    @staticmethod
     def _without_runtime_prompt_context(context: Dict[str, Any]) -> Dict[str, Any]:
         """
         Return a shallow copy without runtime-only prompt context.
@@ -3886,6 +4278,303 @@ class StockAnalysisPipeline:
 
         return context
     
+    @staticmethod
+    def _captured_news_matches_subject(
+        captured: Any,
+        *,
+        code: str,
+        analysis_target: Optional[AnalysisTarget] = None,
+    ) -> bool:
+        """Verify a captured Agent SearchResponse belongs to the currently analyzed subject."""
+        if not isinstance(captured, CapturedNewsResponse):
+            return False
+        candidate_code = str(captured.stock_code or "").strip() or str(captured.query_code or "").strip()
+        if not candidate_code:
+            return False
+
+        target_parsed = analysis_target if analysis_target is not None else parse_analysis_target(code)
+        is_index = target_parsed.asset_type == ParseStatus.INDEX
+
+        captured_asset_type = str(captured.asset_type or "").strip().lower()
+        if captured_asset_type in {ParseStatus.INDEX, ParseStatus.STOCK}:
+            captured_is_index = captured_asset_type == ParseStatus.INDEX
+        else:
+            captured_is_index = parse_analysis_target(candidate_code).asset_type == ParseStatus.INDEX
+
+        if is_index != captured_is_index:
+            return False
+
+        if is_index:
+            expected_ids = {
+                str(value).strip().upper()
+                for value in (
+                    getattr(target_parsed, "canonical_id", None),
+                    code,
+                )
+                if str(value or "").strip()
+            }
+            return candidate_code.upper() in expected_ids
+
+        target_identity = resolve_daily_stock_identity(code)
+        captured_identity = resolve_daily_stock_identity(candidate_code)
+        if target_identity is not None and captured_identity is not None:
+            if (
+                target_identity.market != captured_identity.market
+                or target_identity.normalized_code != captured_identity.normalized_code
+            ):
+                return False
+            explicit_target_ex = StockAnalysisPipeline._explicit_cn_exchange_prefix(code)
+            explicit_captured_ex = StockAnalysisPipeline._explicit_cn_exchange_prefix(candidate_code)
+            if (
+                explicit_target_ex is not None
+                and explicit_captured_ex is not None
+                and explicit_target_ex != explicit_captured_ex
+            ):
+                return False
+            return True
+
+        if target_identity is not None or captured_identity is not None:
+            return False
+
+        return code.strip().upper() == candidate_code.strip().upper()
+
+    @staticmethod
+    def _portfolio_market_symbol_candidates(code: str, target_market: str) -> List[str]:
+        """Return same-market bare/suffix ledger aliases for international equity positions.
+
+        Callers MUST still enforce ``position_market == target_market`` when matching
+        replayed positions so same-number cross-market holdings remain strictly isolated.
+        """
+        raw_upper = str(code or "").strip().upper()
+        norm_upper = str(normalize_stock_code(code) or "").strip().upper()
+        market_norm = str(target_market or "").strip().lower()
+        candidates: List[str] = []
+
+        def _add(value: str) -> None:
+            item = str(value or "").strip().upper()
+            if item and item not in candidates:
+                candidates.append(item)
+
+        suffixes_by_market = {
+            "jp": (".T",),
+            "kr": (".KS", ".KQ"),
+            "tw": (".TW", ".TWO"),
+            "au": (".AX",),
+            "us": (".US",),
+        }
+        market_suffixes = suffixes_by_market.get(market_norm, ())
+        for value in (raw_upper, norm_upper):
+            if not value:
+                continue
+            for suffix in market_suffixes:
+                if value.endswith(suffix):
+                    stem = value[: -len(suffix)].strip()
+                    if stem:
+                        _add(stem)
+        if market_norm == "us" and norm_upper and "." not in norm_upper:
+            _add(f"{norm_upper}.US")
+        return candidates
+
+    @staticmethod
+    def _explicit_cn_exchange_prefix(symbol: str) -> Optional[str]:
+        raw = str(symbol or "").strip().upper()
+        if len(raw) >= 8 and raw[:2] in {"SH", "SZ", "BJ"} and raw[2:].isdigit():
+            return raw[:2]
+        if len(raw) >= 8 and raw[:2] == "SS" and raw[2:].isdigit():
+            return "SH"
+        if "." in raw:
+            base, suffix = raw.rsplit(".", 1)
+            if base.isdigit() and suffix in {"SH", "SS", "SZ", "BJ"}:
+                return "SH" if suffix == "SS" else suffix
+        return None
+
+    def _resolve_local_portfolio_context(
+        self,
+        code: str,
+        *,
+        current_time: Optional[datetime] = None,
+        analysis_target: Optional[AnalysisTarget] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Auto-hydrate local open portfolio position (> 0) without external network calls."""
+        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
+            return None
+
+        db = getattr(self, "db", None)
+        from src.storage import DatabaseManager
+
+        if not isinstance(db, DatabaseManager):
+            return None
+
+        try:
+            from src.repositories.portfolio_repo import PortfolioRepository
+            from src.services.portfolio_service import PortfolioService
+
+            normalized_code = normalize_stock_code(code)
+            target_market = (
+                get_market_for_stock(normalized_code)
+                or get_market_for_stock(code)
+                or ""
+            ).strip().lower()
+            market = target_market or "cn"
+            repo = PortfolioRepository(db_manager=db)
+            service = PortfolioService(repo=repo)
+
+            lookup_candidates = {
+                str(item).strip().upper()
+                for item in (
+                    *_symbol_scope_lookup_values(code, market),
+                    *service._build_symbol_filter_values(code),
+                    *self._portfolio_market_symbol_candidates(code, target_market),
+                )
+                if str(item or "").strip()
+            }
+            if not lookup_candidates:
+                return None
+
+            _rows, trade_count = repo.query_trades(
+                account_id=None,
+                date_from=None,
+                date_to=None,
+                symbols=sorted(lookup_candidates),
+                side=None,
+                page=1,
+                page_size=1,
+            )
+            if trade_count <= 0:
+                return None
+
+            resume_date = self._resolve_resume_target_date(
+                code,
+                current_time=current_time,
+                analysis_target=analysis_target,
+            )
+            reference_date = (
+                current_time.date()
+                if isinstance(current_time, datetime)
+                else date.today()
+            )
+            as_of_date = max(reference_date, resume_date)
+            snapshot = service.get_portfolio_snapshot(
+                as_of=as_of_date,
+                cost_method="fifo",
+                include_realtime=False,
+                read_only=True,
+            )
+
+            normalized_targets = {
+                service._normalize_symbol_for_position(candidate)
+                for candidate in lookup_candidates
+            }
+            normalized_targets.discard("")
+            explicit_code_exchange = self._explicit_cn_exchange_prefix(code)
+
+            matches: List[Tuple[Dict[str, Any], Dict[str, Any], str, float]] = []
+            for account in snapshot.get("accounts") or []:
+                if not isinstance(account, dict):
+                    continue
+                for position in account.get("positions") or []:
+                    if not isinstance(position, dict):
+                        continue
+                    position_market = (
+                        str(position.get("market") or account.get("market") or "").strip().lower()
+                    )
+                    if target_market and position_market != target_market:
+                        continue
+                    raw_pos_symbol = str(position.get("symbol") or "")
+                    position_symbol = service._normalize_symbol_for_position(raw_pos_symbol)
+                    if position_symbol not in normalized_targets:
+                        continue
+                    explicit_pos_exchange = self._explicit_cn_exchange_prefix(raw_pos_symbol)
+                    if (
+                        explicit_code_exchange is not None
+                        and explicit_pos_exchange is not None
+                        and explicit_code_exchange != explicit_pos_exchange
+                    ):
+                        continue
+                    try:
+                        quantity = float(position.get("quantity") or 0.0)
+                    except (TypeError, ValueError):
+                        quantity = 0.0
+                    if not math.isfinite(quantity) or quantity <= 0:
+                        continue
+                    matches.append((account, position, position_symbol, quantity))
+
+            if not matches:
+                return None
+
+            matches.sort(
+                key=lambda item: (
+                    -item[3],
+                    int(item[0].get("account_id") or 0),
+                )
+            )
+            account, position, position_symbol, qty = matches[0]
+            price_available = bool(position.get("price_available", True))
+            price_source = position.get("price_source")
+            price_provider = position.get("price_provider")
+            price_date = position.get("price_date")
+            price_stale = bool(position.get("price_stale"))
+            unrealized_pnl_base = position.get("unrealized_pnl_base")
+            unrealized_pnl_pct = position.get("unrealized_pnl_pct")
+
+            if not price_available:
+                fallback_symbol = normalize_stock_code(code)
+                close_info = (
+                    repo.get_latest_close_with_date(symbol=fallback_symbol, as_of=as_of_date)
+                    if fallback_symbol
+                    else None
+                )
+                if close_info is not None and close_info[0] > 0:
+                    close_price, close_date = close_info
+                    pos_currency = str(position.get("currency") or account.get("base_currency") or "CNY")
+                    base_currency = str(account.get("base_currency") or pos_currency)
+                    total_cost_val = float(position.get("total_cost") or 0.0)
+                    market_base, _, _ = service.convert_amount(
+                        amount=qty * float(close_price),
+                        from_currency=pos_currency,
+                        to_currency=base_currency,
+                        as_of_date=as_of_date,
+                    )
+                    cost_base, _, _ = service.convert_amount(
+                        amount=total_cost_val,
+                        from_currency=pos_currency,
+                        to_currency=base_currency,
+                        as_of_date=as_of_date,
+                    )
+                    unrealized_pnl_base = round(market_base - cost_base, 8)
+                    unrealized_pnl_pct = (
+                        round((market_base - cost_base) / cost_base * 100.0, 8)
+                        if abs(cost_base) > 1e-8
+                        else None
+                    )
+                    price_source = "history_close"
+                    price_provider = None
+                    price_date = close_date.isoformat() if close_date else None
+                    price_stale = bool(close_date < as_of_date) if close_date else True
+                    price_available = True
+
+            return {
+                "account_id": account.get("account_id"),
+                "account_name": account.get("account_name"),
+                "symbol": position_symbol or service._normalize_symbol_for_position(code),
+                "market": position.get("market"),
+                "currency": position.get("currency"),
+                "quantity": position.get("quantity"),
+                "avg_cost": position.get("avg_cost"),
+                "total_cost": position.get("total_cost"),
+                "unrealized_pnl_base": unrealized_pnl_base,
+                "unrealized_pnl_pct": unrealized_pnl_pct,
+                "price_source": price_source,
+                "price_provider": price_provider,
+                "price_date": price_date,
+                "price_stale": price_stale,
+                "price_available": price_available,
+                "cost_method": snapshot.get("cost_method") or "fifo",
+            }
+        except Exception as exc:
+            logger.debug("[%s] Auto-hydrate local portfolio context skipped: %s", code, exc)
+            return None
+
     def process_single_stock(
         self,
         code: str,
@@ -3896,6 +4585,8 @@ class StockAnalysisPipeline:
         current_time: Optional[datetime] = None,
         force_refresh: bool = False,
         analysis_target: Optional[AnalysisTarget] = None,
+        *,
+        cross_asset_cutoff_at: Optional[datetime] = None,
     ) -> Optional[AnalysisResult]:
         """
         处理单只股票的完整流程
@@ -3971,11 +4662,28 @@ class StockAnalysisPipeline:
                 logger.info(f"[{code}] Skipping AI analysis (dry-run mode)")
                 return None
             
-            analyze_kwargs = {"query_id": effective_query_id}
+            analyze_kwargs: Dict[str, Any] = {"query_id": effective_query_id}
             if current_time is not None:
                 analyze_kwargs["current_time"] = current_time
             if analysis_target is not None:
                 analyze_kwargs["analysis_target"] = analysis_target
+            if cross_asset_cutoff_at is not None and _supports_explicit_keyword(
+                self.analyze_stock,
+                "cross_asset_cutoff_at",
+            ):
+                analyze_kwargs["cross_asset_cutoff_at"] = cross_asset_cutoff_at
+            explicit_portfolio_context = getattr(self, "portfolio_context", None)
+            if not isinstance(explicit_portfolio_context, dict):
+                hydrated_portfolio_context = self._resolve_local_portfolio_context(
+                    code,
+                    current_time=current_time,
+                    analysis_target=analysis_target,
+                )
+                if hydrated_portfolio_context is not None and _supports_explicit_keyword(
+                    self.analyze_stock,
+                    "portfolio_context",
+                ):
+                    analyze_kwargs["portfolio_context"] = hydrated_portfolio_context
             result = self.analyze_stock(code, report_type, **analyze_kwargs)
             if _is_current_stock_cancelled():
                 logger.warning("[%s] Cancelled due to timeout, discarding analysis result", code)

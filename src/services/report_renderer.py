@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -309,13 +310,20 @@ def format_attribution_weights_line(
 
 
 def _resolve_templates_dir() -> Path:
-    """Resolve template directory relative to project root."""
+    """Resolve template directory relative to PyInstaller bundle or project root."""
     config = get_config()
-    base = Path(__file__).resolve().parent.parent.parent
     templates_dir = Path(config.report_templates_dir)
-    if not templates_dir.is_absolute():
-        return base / templates_dir
-    return templates_dir
+    if templates_dir.is_absolute():
+        return templates_dir
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        bundled = Path(bundle_root) / templates_dir
+        if bundled.is_dir():
+            return bundled
+    repo_templates = Path(__file__).resolve().parent.parent.parent / templates_dir
+    if bundle_root and not repo_templates.is_dir():
+        return Path(bundle_root) / templates_dir
+    return repo_templates
 
 
 from src.services.empty_news import empty_news_disclosure
@@ -396,10 +404,16 @@ def render(
             "alert": "sell",
         }.get(display_action, display_action)
         _, se, _ = get_signal_level(signal_action or display_advice, r.sentiment_score, report_language)
+        from src.services.candlestick_evidence import format_candlestick_evidence
+
         rn = get_localized_stock_name(r.name, r.code, report_language)
         sorted_enriched.append({
             "result": r,
             "empty_news_disclosure": empty_news_disclosure(r, report_language),
+            "candlestick_evidence": format_candlestick_evidence(
+                getattr(r, "candlestick_patterns", None),
+                report_language,
+            ),
             "signal_text": display_advice,
             "signal_emoji": se,
             "stock_name": _escape_md(rn),

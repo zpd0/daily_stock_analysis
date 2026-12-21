@@ -200,12 +200,12 @@ class _EmailHtmlEnhancer(HTMLParser):
     """
 
     _TAG_INLINE_STYLES: Dict[str, str] = {
-        "h1": "font-size:20px;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px",
-        "h2": "font-size:17px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px",
-        "h3": "font-size:15px;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px",
-        "blockquote": "margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;color:#334155",
+        "h1": "font-size:20px;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px",
+        "h2": "font-size:17px;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px",
+        "h3": "font-size:15px;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px",
+        "blockquote": "margin:10px 0;padding:8px 12px;border-left:3px solid #2563eb",
         "hr": "border:none;border-top:1px solid #e2e8f0;margin:16px 0",
-        "pre": "margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;overflow-x:auto",
+        "pre": "margin:10px 0;padding:10px 12px;border:1px solid #e2e8f0;overflow-x:auto",
     }
 
     def __init__(self) -> None:
@@ -403,6 +403,23 @@ def _enhance_email_html(raw_html: str) -> str:
     return parser.get_html()
 
 
+def email_dark_mode_css(rules: Dict[str, str], *, include_outlook: bool = True) -> str:
+    """Apply the same palette to dark-mode media queries and Outlook's message wrapper."""
+    media = []
+    outlook = []
+    for selectors, style in rules.items():
+        media.append(f"{selectors}{{{style}}}")
+        if not include_outlook:
+            continue
+        scoped = ",".join(
+            f"[{attr}] {selector}"
+            for attr in ("data-ogsc", "data-ogsb")
+            for selector in selectors.split(",")
+        )
+        outlook.append(f"{scoped}{{{style}}}")
+    return "@media (prefers-color-scheme: dark){" + "".join(media) + "}" + "".join(outlook)
+
+
 def markdown_to_html_document(markdown_text: str) -> str:
     """
     Convert Markdown to a complete HTML document (for email, AstrBot, etc.).
@@ -426,22 +443,22 @@ def markdown_to_html_document(markdown_text: str) -> str:
 
     css_style = (
         f"body{{margin:0;padding:16px 10px;background:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%}}"
-        ".dsa-report-card{max-width:740px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box}"
-        "h1{font-size:20px;line-height:1.35;font-weight:700;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px}"
-        "h2{font-size:17px;line-height:1.4;font-weight:700;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px}"
-        "h3{font-size:15px;line-height:1.4;font-weight:600;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px}"
-        "h4{font-size:14px;font-weight:600;color:#334155;margin:12px 0 6px}"
+        ".dsa-report-card{max-width:740px;margin:0 auto;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box}"
+        "h1{font-size:20px;line-height:1.35;font-weight:700;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px}"
+        "h2{font-size:17px;line-height:1.4;font-weight:700;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px}"
+        "h3{font-size:15px;line-height:1.4;font-weight:600;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px}"
+        "h4{font-size:14px;font-weight:600;margin:12px 0 6px}"
         "p{margin:0 0 10px;line-height:1.65}ul,ol{margin:4px 0 10px;padding-left:20px}li{margin:3px 0;line-height:1.6}"
-        "strong{color:#0f172a;font-weight:600}a{color:#2563eb;text-decoration:none}"
-        "blockquote{margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;color:#334155;font-size:13.5px}"
-        f"code{{padding:2px 5px;font-size:88%;background:#f1f5f9;color:#0f172a;border-radius:4px;font-family:{_EMAIL_MONO_STACK}}}"
+        "strong{font-weight:600}a{color:#1d4ed8;text-decoration:none}"
+        "blockquote{margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;font-size:13.5px}"
+        f"code{{padding:2px 5px;font-size:88%;background:#f1f5f9;border-radius:4px;font-family:{_EMAIL_MONO_STACK}}}"
         f"pre{{margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;overflow-x:auto;font-family:{_EMAIL_MONO_STACK};font-size:12.5px;line-height:1.45}}"
         "pre code{padding:0;background:none}hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}"
         ".dsa-table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:12px 0;border:1px solid #e2e8f0;border-radius:8px;background:#fff}"
         ".dsa-table{border-collapse:collapse;table-layout:auto;font-size:13px;line-height:1.45;margin:0}"
         ".dsa-table-wide{width:max-content;min-width:100%}.dsa-table-narrow{width:100%}"
-        ".dsa-table th{background:#f8fafc;color:#334155;font-weight:600;padding:7px 10px;border-bottom:1px solid #cbd5e1;text-align:left;white-space:nowrap;word-break:keep-all;overflow-wrap:normal}"
-        ".dsa-table td{padding:7px 10px;border-bottom:1px solid #e2e8f0;color:#1e293b;text-align:left;font-variant-numeric:tabular-nums}"
+        ".dsa-table th{background:#f8fafc;font-weight:600;padding:7px 10px;border-bottom:1px solid #cbd5e1;text-align:left;white-space:nowrap;word-break:keep-all;overflow-wrap:normal}"
+        ".dsa-table td{padding:7px 10px;border-bottom:1px solid #e2e8f0;text-align:left;font-variant-numeric:tabular-nums}"
         ".dsa-table tbody tr:nth-child(even) td{background:#f8fafc}.dsa-table tr:hover td{background:#f1f5f9}"
         "@media only screen and (max-width:600px){"
         "body{padding:8px 6px!important;font-size:14px!important}"
@@ -450,15 +467,25 @@ def markdown_to_html_document(markdown_text: str) -> str:
         ".dsa-table{font-size:12px!important}.dsa-table th,.dsa-table td{padding:6px 8px!important}}"
     )
 
+    css_style += email_dark_mode_css({
+        "body": "background:#0f172a;color:#f1f5f9",
+        ".dsa-report-card,.dsa-table-wrap": "background:#1e293b;color:#f1f5f9;border-color:#475569",
+        "blockquote,pre,code,.dsa-table th,.dsa-table tbody tr:nth-child(even) td,.dsa-table tr:hover td":
+            "background:#334155;color:#f1f5f9",
+        "a": "color:#93c5fd",
+    })
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>{css_style}</style>
 </head>
-<body style="margin:0;padding:16px 10px;background-color:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%;">
-<div class="dsa-report-card" style="max-width:740px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box;">
+<body style="margin:0;padding:16px 10px;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%;">
+<div class="dsa-report-card" style="max-width:740px;margin:0 auto;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box;">
 {html_content}
 </div>
 </body>
@@ -922,6 +949,97 @@ _REDUNDANT_BOARD_RANK_RE = re.compile(r"^(?:排名|rank|순위)$", re.IGNORECASE
 _REDUNDANT_BOARD_COL_RE = re.compile(
     r"(?:题材|板块|行业|概念|sector|concept|theme|테마|업종)", re.IGNORECASE
 )
+_INDEX_CLOSE_COL_RE = re.compile(
+    r"^(?:最新|收盘|收盘点位|当前|点位|last|close|price|종가|현재가)$", re.IGNORECASE
+)
+_INDEX_CHANGE_COL_RE = re.compile(
+    r"^(?:涨跌幅|涨跌|change(?:\s*%)?|pct|등락률)$", re.IGNORECASE
+)
+_INDEX_AMPLITUDE_COL_RE = re.compile(r"^(?:振幅|amplitude|진폭)$", re.IGNORECASE)
+_INDEX_TURNOVER_COL_RE = re.compile(
+    r"^(?:成交额|turnover|거래대금)(?:\s*[\(（].*[\)）])?$", re.IGNORECASE
+)
+_PCT_TOKEN_RE = re.compile(r"([+-]?\d+(?:\.\d+)?%)")
+_PLACEHOLDER_CELL_VALUES = frozenset(
+    {"", "-", "--", "—", "–", "n/a", "na", "none", "null", "暂无"}
+)
+_AMPLITUDE_METRIC_LABELS = frozenset({"振幅", "amplitude", "진폭"})
+_TURNOVER_METRIC_LABELS = frozenset({"成交额", "turnover", "거래대금"})
+
+
+def _norm_market_label(text: str) -> str:
+    return re.sub(r"\s+", " ", _strip_inline_markdown(text or "")).strip().lower()
+
+
+def _is_placeholder_cell(text: str) -> bool:
+    return _strip_inline_markdown(text or "").strip().lower() in _PLACEHOLDER_CELL_VALUES
+
+
+def _extract_pct_token(text: str) -> str:
+    match = _PCT_TOKEN_RE.search(_strip_inline_markdown(text or ""))
+    return match.group(1) if match else ""
+
+
+def _parse_table_data_rows(table_lines: List[str], num_cols: int) -> List[List[str]]:
+    rows: List[List[str]] = []
+    for raw in table_lines[2:]:
+        if _is_markdown_table_separator(raw):
+            continue
+        cells = _parse_markdown_table_row(raw)
+        if not cells:
+            continue
+        if len(cells) < num_cols:
+            cells = cells + [""] * (num_cols - len(cells))
+        rows.append(cells)
+    return rows
+
+
+def _index_coverage_map(structured_indices: Any) -> Dict[str, tuple[bool, bool]]:
+    coverage: Dict[str, tuple[bool, bool]] = {}
+    for idx in structured_indices or ():
+        name = _norm_market_label(
+            idx.get("name", "") if isinstance(idx, dict) else getattr(idx, "name", "")
+        )
+        if not name:
+            continue
+        extras = idx.get("extras", ()) if isinstance(idx, dict) else (getattr(idx, "extras", ()) or ())
+        has_amp = False
+        has_turn = False
+        for metric in extras:
+            label = (
+                metric.get("label", "") if isinstance(metric, dict) else getattr(metric, "label", "")
+            )
+            value = (
+                metric.get("value", "") if isinstance(metric, dict) else getattr(metric, "value", "")
+            )
+            if not str(value or "").strip():
+                continue
+            norm_lbl = str(label or "").strip().lower()
+            if norm_lbl in _AMPLITUDE_METRIC_LABELS:
+                has_amp = True
+            elif norm_lbl in _TURNOVER_METRIC_LABELS:
+                has_turn = True
+        prev_amp, prev_turn = coverage.get(name, (False, False))
+        coverage[name] = (prev_amp or has_amp, prev_turn or has_turn)
+    return coverage
+
+
+def _board_coverage_sets(structured_boards: Any) -> tuple[set[str], set[tuple[str, str]]]:
+    names: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    for board in structured_boards or ():
+        name = _norm_market_label(
+            board.get("name", "") if isinstance(board, dict) else getattr(board, "name", "")
+        )
+        if not name:
+            continue
+        names.add(name)
+        pct = _extract_pct_token(
+            board.get("change_pct", "") if isinstance(board, dict) else getattr(board, "change_pct", "")
+        )
+        if pct:
+            pairs.add((name, pct))
+    return names, pairs
 
 
 def _is_redundant_market_table(
@@ -929,6 +1047,8 @@ def _is_redundant_market_table(
     *,
     has_structured_indices: bool,
     has_structured_boards: bool,
+    structured_indices: Optional[Any] = None,
+    structured_boards: Optional[Any] = None,
 ) -> bool:
     if len(table_lines) < 2 or not _is_markdown_table_separator(table_lines[1]):
         return False
@@ -936,11 +1056,78 @@ def _is_redundant_market_table(
     if not headers:
         return False
     first = headers[0]
+
     if has_structured_indices and _REDUNDANT_INDEX_TABLE_RE.match(first):
+        data_rows = _parse_table_data_rows(table_lines, len(headers))
+        if not data_rows:
+            return False
+        amp_cols: List[int] = []
+        turn_cols: List[int] = []
+        extra_cols: List[int] = []
+        for col_idx, header in enumerate(headers[1:], start=1):
+            if _INDEX_CLOSE_COL_RE.match(header) or _INDEX_CHANGE_COL_RE.match(header):
+                continue
+            if _INDEX_AMPLITUDE_COL_RE.match(header):
+                amp_cols.append(col_idx)
+            elif _INDEX_TURNOVER_COL_RE.match(header):
+                turn_cols.append(col_idx)
+            else:
+                extra_cols.append(col_idx)
+
+        # Never drop an index table containing non-empty extra columns (e.g. Open/High/Low).
+        for row in data_rows:
+            if any(not _is_placeholder_cell(row[c]) for c in extra_cols):
+                return False
+
+        if structured_indices is not None:
+            coverage = _index_coverage_map(structured_indices)
+            for row in data_rows:
+                row_name = _norm_market_label(row[0])
+                if not row_name or row_name not in coverage:
+                    return False
+                has_amp, has_turn = coverage[row_name]
+                if not has_amp and any(not _is_placeholder_cell(row[c]) for c in amp_cols):
+                    return False
+                if not has_turn and any(not _is_placeholder_cell(row[c]) for c in turn_cols):
+                    return False
         return True
+
     if has_structured_boards and _REDUNDANT_BOARD_RANK_RE.match(first):
-        if any(_REDUNDANT_BOARD_COL_RE.search(h) for h in headers[1:]):
-            return True
+        board_col_idx = next(
+            (idx for idx, h in enumerate(headers[1:], start=1) if _REDUNDANT_BOARD_COL_RE.search(h)),
+            None,
+        )
+        if board_col_idx is None:
+            return False
+        data_rows = _parse_table_data_rows(table_lines, len(headers))
+        if not data_rows:
+            return False
+        change_cols: List[int] = []
+        extra_cols = []
+        for col_idx, header in enumerate(headers[1:], start=1):
+            if col_idx == board_col_idx:
+                continue
+            if _INDEX_CHANGE_COL_RE.match(header):
+                change_cols.append(col_idx)
+            else:
+                extra_cols.append(col_idx)
+
+        for row in data_rows:
+            if any(not _is_placeholder_cell(row[c]) for c in extra_cols):
+                return False
+
+        if structured_boards is not None:
+            covered_names, covered_pairs = _board_coverage_sets(structured_boards)
+            for row in data_rows:
+                board_name = _norm_market_label(row[board_col_idx])
+                if not board_name or board_name not in covered_names:
+                    return False
+                for chg_idx in change_cols:
+                    pct = _extract_pct_token(row[chg_idx])
+                    if pct and (board_name, pct) not in covered_pairs:
+                        return False
+        return True
+
     return False
 
 
@@ -950,16 +1137,19 @@ def extract_market_review_summary_lines(
     skip_title: str = "",
     has_structured_indices: bool = False,
     has_structured_boards: bool = False,
+    structured_indices: Optional[Any] = None,
+    structured_boards: Optional[Any] = None,
     unwrap_links: bool = True,
     strip_bold: bool = True,
 ) -> List[str]:
     """Extract 100% of market-review commentary and non-redundant tables losslessly.
 
-    Tables already rendered structurally (major indices / top-5 theme rankings)
-    and their immediately preceding empty headings are omitted to avoid
-    duplication; all other tables (e.g. capital flow / liquidity tables) are
-    flattened via ``markdown_tables_to_key_value_rows`` and ALL commentary lines
-    are preserved with zero line-count truncation.
+    Tables already rendered structurally with full field coverage (major indices
+    / top-5 theme rankings) and their immediately preceding empty headings are
+    omitted to avoid duplication; tables containing additional non-empty columns
+    (such as Open/High/Low or foreign-currency turnover) or unrendered boards
+    are preserved and flattened via ``markdown_tables_to_key_value_rows`` with
+    zero line-count truncation.
     """
     raw_lines = [ln.strip() for ln in (markdown_text or "").splitlines()]
     norm_skip = re.sub(r"\s+", "", skip_title or "")
@@ -1001,6 +1191,8 @@ def extract_market_review_summary_lines(
                 tbl,
                 has_structured_indices=has_structured_indices,
                 has_structured_boards=has_structured_boards,
+                structured_indices=structured_indices,
+                structured_boards=structured_boards,
             ):
                 # Drop orphaned heading that only introduced this redundant table
                 pending_heading = None

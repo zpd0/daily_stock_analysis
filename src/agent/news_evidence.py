@@ -19,19 +19,34 @@ from __future__ import annotations
 import logging
 import threading
 from contextvars import ContextVar, Token
-from typing import Optional
+from dataclasses import dataclass
+from typing import Any, List, Optional
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class CapturedNewsResponse:
+    """Captured Agent search response bound to its normalized stock identity."""
+
+    dimension: str
+    response: Any
+    stock_code: str = ""
+    query_code: str = ""
+    asset_type: str = ""
+
+
 class NewsEvidenceAccumulator:
-    """线程安全地累计 Agent 本次分析实际消费的新闻条数。"""
+    """线程安全地累计 Agent 本次分析实际消费的新闻条数与搜索结果。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._total = 0
+        self._search_failed = False
+        self._searched = False
+        self._captured_responses: List[CapturedNewsResponse] = []
 
-    def record(self, count: int) -> None:
+    def record(self, count: int, *, failed: bool = False) -> None:
         """记录一次搜索工具真实返回的条数；零命中也必须记录（记 0）。"""
         try:
             value = int(count)
@@ -41,11 +56,79 @@ class NewsEvidenceAccumulator:
             value = 0
         with self._lock:
             self._total += value
+            self._searched = True
+            self._search_failed |= failed
+
+    def record_response(
+        self,
+        dimension: str,
+        response: Any,
+        *,
+        stock_code: str = "",
+        query_code: str = "",
+        asset_type: str = "",
+    ) -> None:
+        """记录一次搜索工具真实返回的 SearchResponse（绑定规范化标的身份），供分析后落库复用。"""
+        if not response or not getattr(response, "success", False):
+            return
+        results = getattr(response, "results", None)
+        if not results:
+            return
+        dim = str(dimension or "latest_news").strip() or "latest_news"
+        norm_stock = str(stock_code or "").strip()
+        norm_query = str(query_code or "").strip()
+        norm_asset_type = str(asset_type or "").strip().lower()
+        with self._lock:
+            self._captured_responses.append(
+                CapturedNewsResponse(
+                    dimension=dim,
+                    response=response,
+                    stock_code=norm_stock,
+                    query_code=norm_query,
+                    asset_type=norm_asset_type,
+                )
+            )
+
+    def merge_from(self, other: "NewsEvidenceAccumulator") -> None:
+        """Merge staged evidence from a completed, non-timed-out tool call."""
+        with other._lock:
+            other_total = other._total
+            other_responses = list(other._captured_responses)
+            other_searched = other._searched
+            other_failed = other._search_failed
+        with self._lock:
+            self._searched |= other_searched
+            self._search_failed |= other_failed
+            self._total += other_total
+            self._captured_responses.extend(other_responses)
 
     @property
     def total(self) -> int:
         with self._lock:
             return self._total
+
+    @property
+    def captured_responses(self) -> List[CapturedNewsResponse]:
+        with self._lock:
+            return list(self._captured_responses)
+
+    def empty_search_limitation(self, tool_calls_log: List[dict]) -> Optional[str]:
+        """Only label completed zero-hit searches as empty. Timed-out workers never merge."""
+        with self._lock:
+            if self._total:
+                return None
+            failed, searched = self._search_failed, self._searched
+        for entry in tool_calls_log:
+            if not isinstance(entry, dict) or entry.get("guarded") or entry.get("cached"):
+                continue
+            if entry.get("tool") not in ("search_stock_news", "search_comprehensive_intel"):
+                continue
+            if entry.get("timeout") is True:
+                return "news: timeout"
+        # Invalid arguments and policy blocks can fail before a search actually runs.
+        if failed:
+            return "news: fetch_failed"
+        return "news: empty" if searched else None
 
     def resolve(self, *, search_available: bool) -> Optional[int]:
         """收敛成 `news_result_count` 的三态语义。
@@ -73,6 +156,11 @@ def activate_news_evidence_scope() -> Token:
     return _CURRENT_ACCUMULATOR.set(NewsEvidenceAccumulator())
 
 
+def set_news_evidence_accumulator(accumulator: Optional[NewsEvidenceAccumulator]) -> Token:
+    """Bind a specific NewsEvidenceAccumulator (e.g., per-tool staged accumulator)."""
+    return _CURRENT_ACCUMULATOR.set(accumulator)
+
+
 def get_current_news_evidence() -> Optional[NewsEvidenceAccumulator]:
     return _CURRENT_ACCUMULATOR.get()
 
@@ -86,7 +174,7 @@ def reset_news_evidence_scope(token: Optional[Token]) -> None:
         logger.warning("news evidence scope reset failed: %s", exc)
 
 
-def record_news_evidence(count: int) -> None:
+def record_news_evidence(count: int, *, failed: bool = False) -> None:
     """供 Agent 搜索工具调用。
 
     没有活动作用域时静默忽略：非 Agent 路径自己直接维护计数，工具也可能在
@@ -96,4 +184,25 @@ def record_news_evidence(count: int) -> None:
     accumulator = _CURRENT_ACCUMULATOR.get()
     if accumulator is None:
         return
-    accumulator.record(count)
+    accumulator.record(count, failed=failed)
+
+
+def record_news_response(
+    dimension: str,
+    response: Any,
+    *,
+    stock_code: str = "",
+    query_code: str = "",
+    asset_type: str = "",
+) -> None:
+    """记录 Agent 搜索工具拿到的有效 SearchResponse（含标的归属），供分析结束后持久化复用。"""
+    accumulator = _CURRENT_ACCUMULATOR.get()
+    if accumulator is None:
+        return
+    accumulator.record_response(
+        dimension,
+        response,
+        stock_code=stock_code,
+        query_code=query_code,
+        asset_type=asset_type,
+    )

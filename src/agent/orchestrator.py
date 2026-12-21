@@ -72,7 +72,7 @@ from src.agent.runtime_facts import (
     build_agent_runtime_facts,
 )
 from src.agent.runner import parse_dashboard_json, sanitize_non_finite_floats
-from src.agent.stock_scope import StockScopeResolution
+from src.agent.stock_scope import StockScopeResolution, sanitize_portfolio_context_for_llm
 from src.agent.stream_events import stream_event
 from src.agent.tools.registry import ToolRegistry
 from src.config import AGENT_MAX_STEPS_DEFAULT, get_config
@@ -719,6 +719,7 @@ class AgentOrchestrator:
                         tc for tc in (stage_result.meta.get("tool_calls_log") or [])
                     )
                     models_used.extend(stage_result.meta.get("models_used", []))
+                    self._merge_stage_tool_failures(ctx, stage_result)
 
                 elapsed_s = time.time() - t0
                 if tech_result.status == StageStatus.FAILED:
@@ -884,6 +885,7 @@ class AgentOrchestrator:
                             tc for tc in (stage_result.meta.get("tool_calls_log") or [])
                         )
                         models_used.extend(stage_result.meta.get("models_used", []))
+                        self._merge_stage_tool_failures(ctx, stage_result)
                         if stage_result.status == StageStatus.FAILED:
                             self._record_degraded_stage(ctx, stage_result.stage_name, stage_result)
                     ctx.opinions.extend(batch.opinions)
@@ -951,6 +953,7 @@ class AgentOrchestrator:
                 tc for tc in (result.meta.get("tool_calls_log") or [])
             )
             models_used.extend(result.meta.get("models_used", []))
+            self._merge_stage_tool_failures(ctx, result)
             elapsed_s = time.time() - t0
             if progress_callback:
                 progress_callback(stream_event(
@@ -1200,6 +1203,8 @@ class AgentOrchestrator:
                 if k not in base_data or base_data[k] != v:
                     ctx.data[k] = v
             for k, v in (sub_ctx.meta or {}).items():
+                if k == "tool_failures":
+                    continue
                 if k not in base_meta or base_meta[k] != v:
                     ctx.meta[k] = v
 
@@ -1213,6 +1218,32 @@ class AgentOrchestrator:
                 ))
 
         return tech_result, intel_result
+
+    @staticmethod
+    def _merge_stage_tool_failures(ctx: AgentContext, stage_result: StageResult) -> None:
+        """Deterministically merge validated low-sensitivity stage tool failures on the main thread."""
+        from src.agent.tool_semantics import (
+            MAX_HANDOFF_FACTS,
+            ToolFailureFact,
+            rank_and_bound_failure_facts,
+        )
+
+        incoming = stage_result.meta.get("tool_failures")
+        if not isinstance(incoming, (list, tuple)):
+            return
+        valid_incoming = [item for item in incoming if type(item) is ToolFailureFact]
+        if not valid_incoming:
+            return
+        existing = ctx.meta.get("tool_failures")
+        valid_existing = (
+            [item for item in existing if type(item) is ToolFailureFact]
+            if isinstance(existing, (list, tuple))
+            else []
+        )
+        ctx.meta["tool_failures"] = rank_and_bound_failure_facts(
+            [*valid_existing, *valid_incoming],
+            limit=MAX_HANDOFF_FACTS,
+        )
 
     def _build_specialist_agents(self, ctx: AgentContext) -> list:
         """Build specialist sub-agents based on requested skills.
@@ -1228,16 +1259,28 @@ class AgentOrchestrator:
                 skill_instructions=self._resolve_skill_instructions(ctx),
                 technical_skill_policy=self.technical_skill_policy,
             )
-            router = SkillRouter()
+            router = SkillRouter(skill_manager=self.skill_manager)
             selected = router.select_skills(ctx, max_count=4)
             if not selected:
                 return []
 
             from src.agent.skills.skill_agent import SkillAgent
             agents = []
+            seen_skills: set[str] = set()
             for skill_id in selected:
+                cleaned = str(skill_id or "").strip()
+                if not cleaned or cleaned in seen_skills:
+                    continue
+                seen_skills.add(cleaned)
+                if self.skill_manager is not None and self.skill_manager.get(cleaned) is None:
+                    logger.warning(
+                        "[Orchestrator] Skipping uninstalled specialist skill '%s'",
+                        cleaned,
+                    )
+                    continue
                 agent = self._prepare_agent(SkillAgent(
-                    skill_id=skill_id,
+                    skill_id=cleaned,
+                    skill_manager=self.skill_manager,
                     **common_kwargs,
                 ))
                 agents.append(agent)
@@ -1629,10 +1672,21 @@ class AgentOrchestrator:
                 ctx.meta["analysis_context_pack_summary"] = analysis_context_pack_summary
 
             # Pre-populate data fields that the caller already has
-            for data_key in ("realtime_quote", "daily_history", "chip_distribution",
-                             "trend_result", "news_context"):
-                if context.get(data_key):
-                    ctx.set_data(data_key, context[data_key])
+            for data_key in (
+                "realtime_quote",
+                "daily_history",
+                "chip_distribution",
+                "trend_result",
+                "news_context",
+                "fundamental_context",
+            ):
+                value = context.get(data_key)
+                if value:
+                    ctx.set_data(data_key, dict(value) if isinstance(value, dict) else value)
+
+            sanitized_portfolio = sanitize_portfolio_context_for_llm(context.get("portfolio_context"))
+            if sanitized_portfolio is not None:
+                ctx.set_data("portfolio_context", sanitized_portfolio)
 
         # Try to extract stock code from the query text
         if scope_resolution is not None:

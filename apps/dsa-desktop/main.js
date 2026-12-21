@@ -2,6 +2,8 @@ const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, nativeTheme } = r
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
+const { fileURLToPath } = require('url');
 const childProcess = require('child_process');
 const { spawn } = childProcess;
 const net = require('net');
@@ -26,6 +28,10 @@ let electronAutoUpdaterConfigured = false;
 let electronUpdateCheckInFlight = false;
 let desktopUpdateCheckInFlight = false;
 let desktopBackendOrigin = '';
+let desktopSessionToken = '';
+let isQuittingAfterBackendStop = false;
+let quitBackendStopInFlight = false;
+const guardedDesktopSessions = new WeakSet();
 
 const STARTUP_STAGE = {
   INITIALIZING: 'initializing',
@@ -51,7 +57,16 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
 const DESKTOP_UPDATE_BACKUP_STAGING_PREFIX = `${DESKTOP_UPDATE_BACKUP_DIR}.staging-`;
 const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = 'runtime-state.json';
+const DESKTOP_PORTFOLIO_PREFERENCES_FILE = 'portfolio-preferences.json';
 const DESKTOP_BACKEND_DEFAULT_HOST = '127.0.0.1';
+const DESKTOP_SESSION_COOKIE_NAME = 'dsa_desktop_session';
+const DESKTOP_SESSION_ENV_VAR = 'DSA_DESKTOP_SESSION_TOKEN';
+const DESKTOP_HEALTH_CHALLENGE_HEADER = 'X-DSA-Desktop-Challenge';
+const DESKTOP_HEALTH_PROOF_HEADER = 'x-dsa-desktop-health-proof';
+const DESKTOP_HEALTH_PROOF_PREFIX = 'dsa-desktop-health-v1:';
+const ALLOWED_EXTERNAL_PROTOCOLS = Object.freeze(new Set(['http:', 'https:']));
+const DESKTOP_QUIT_STOP_TIMEOUT_MS = 5000;
+const DESKTOP_QUIT_SIGKILL_AFTER_MS = 2000;
 const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
 const DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT = 720;
 const DESKTOP_SHARE_IMAGE_MAX_HEIGHT = 20000;
@@ -71,6 +86,7 @@ const MAC_DESKTOP_SYSTEM_PATH_ENTRIES = Object.freeze([
 const DESKTOP_BACKEND_PATH_DELIMITER = isWindows ? ';' : ':';
 const DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES = Object.freeze([
   '.env',
+  DESKTOP_PORTFOLIO_PREFERENCES_FILE,
   path.join('data', 'stock_analysis.db'),
   path.join('data', 'stock_analysis.db-wal'),
   path.join('data', 'stock_analysis.db-shm'),
@@ -1792,12 +1808,238 @@ function buildBackendArgs({ host, port }) {
   ];
 }
 
+function rotateDesktopSessionToken() {
+  desktopSessionToken = crypto.randomBytes(32).toString('hex');
+  return desktopSessionToken;
+}
+
+function ensureDesktopSessionToken() {
+  if (typeof desktopSessionToken !== 'string' || !desktopSessionToken.trim()) {
+    return rotateDesktopSessionToken();
+  }
+  return desktopSessionToken;
+}
+
+function computeDesktopHealthProof(sessionToken, challenge) {
+  if (typeof sessionToken !== 'string' || !sessionToken.trim()) {
+    return '';
+  }
+  if (typeof challenge !== 'string' || !challenge.trim()) {
+    return '';
+  }
+  return crypto
+    .createHmac('sha256', sessionToken.trim())
+    .update(`${DESKTOP_HEALTH_PROOF_PREFIX}${challenge.trim()}`)
+    .digest('hex');
+}
+
+function verifyDesktopHealthProof(sessionToken, challenge, receivedProof) {
+  const normalizedReceived = Array.isArray(receivedProof)
+    ? String(receivedProof[0] || '').trim()
+    : typeof receivedProof === 'string'
+      ? receivedProof.trim()
+      : '';
+  if (!normalizedReceived) {
+    return false;
+  }
+  const expectedProof = computeDesktopHealthProof(sessionToken, challenge);
+  if (!expectedProof) {
+    return false;
+  }
+  const receivedBuf = Buffer.from(normalizedReceived, 'utf-8');
+  const expectedBuf = Buffer.from(expectedProof, 'utf-8');
+  if (receivedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(receivedBuf, expectedBuf);
+}
+
+function stripDesktopSessionCookieHeader(cookieHeader) {
+  if (typeof cookieHeader !== 'string' || !cookieHeader) {
+    return cookieHeader;
+  }
+  const filtered = cookieHeader
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) {
+        return false;
+      }
+      const eqIdx = part.indexOf('=');
+      const name = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).trim();
+      return name !== DESKTOP_SESSION_COOKIE_NAME;
+    });
+  return filtered.join('; ');
+}
+
+function attachDesktopSessionOriginGuard(targetWindow) {
+  const sessionObj = targetWindow?.webContents?.session;
+  const webRequest = sessionObj?.webRequest;
+  if (!sessionObj || !webRequest || typeof webRequest.onBeforeSendHeaders !== 'function') {
+    return false;
+  }
+  if (guardedDesktopSessions.has(sessionObj)) {
+    return true;
+  }
+  guardedDesktopSessions.add(sessionObj);
+  webRequest.onBeforeSendHeaders((details, callback) => {
+    const headers = { ...(details?.requestHeaders || {}) };
+    let requestOrigin = '';
+    try {
+      requestOrigin = new URL(details?.url || '').origin;
+    } catch (_error) {
+      requestOrigin = '';
+    }
+    let expectedOrigin = '';
+    if (desktopBackendOrigin) {
+      try {
+        expectedOrigin = new URL(desktopBackendOrigin).origin;
+      } catch (_error) {
+        expectedOrigin = '';
+      }
+    }
+    if (!expectedOrigin || requestOrigin !== expectedOrigin) {
+      for (const headerName of Object.keys(headers)) {
+        if (headerName.toLowerCase() !== 'cookie') {
+          continue;
+        }
+        const stripped = stripDesktopSessionCookieHeader(headers[headerName]);
+        if (stripped) {
+          headers[headerName] = stripped;
+        } else {
+          delete headers[headerName];
+        }
+      }
+    }
+    callback({ requestHeaders: headers });
+  });
+  return true;
+}
+
+async function configureDesktopSessionCookie(
+  targetWindow,
+  targetUrl,
+  { token = ensureDesktopSessionToken() } = {}
+) {
+  if (!targetWindow || (typeof targetWindow.isDestroyed === 'function' && targetWindow.isDestroyed())) {
+    return false;
+  }
+  attachDesktopSessionOriginGuard(targetWindow);
+  const cookiesApi = targetWindow.webContents?.session?.cookies;
+  if (!cookiesApi || typeof cookiesApi.set !== 'function') {
+    return false;
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(targetUrl);
+  } catch (_error) {
+    throw new Error(`Invalid backend URL for desktop session cookie: ${targetUrl}`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported backend protocol for desktop session cookie: ${parsedUrl.protocol}`);
+  }
+
+  const originUrl = new URL('/', parsedUrl.origin).toString();
+  await cookiesApi.set({
+    url: originUrl,
+    name: DESKTOP_SESSION_COOKIE_NAME,
+    value: token,
+    path: '/',
+    secure: parsedUrl.protocol === 'https:',
+    httpOnly: true,
+    sameSite: 'strict',
+  });
+  return true;
+}
+
+function normalizeSafeExternalUrl(candidateUrl) {
+  if (typeof candidateUrl !== 'string') {
+    return null;
+  }
+  const trimmed = candidateUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) {
+      return null;
+    }
+    return parsed.toString();
+  } catch (_error) {
+    return null;
+  }
+}
+
+async function openSafeExternalUrl(candidateUrl) {
+  const safeUrl = normalizeSafeExternalUrl(candidateUrl);
+  if (!safeUrl) {
+    logLine(`[security] blocked unsafe external URL: ${redactDiagnosticText(String(candidateUrl || ''))}`);
+    return false;
+  }
+  try {
+    await shell.openExternal(safeUrl);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logLine(`[security] failed to open external URL: ${redactDiagnosticText(message)}`);
+    return false;
+  }
+}
+
+function isTrustedMainWindowNavigationUrl(
+  candidateUrl,
+  {
+    backendOrigin = desktopBackendOrigin,
+    loadingFilePath = path.join(__dirname, 'renderer', 'loading.html'),
+  } = {}
+) {
+  if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) {
+    return false;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidateUrl.trim());
+  } catch (_error) {
+    return false;
+  }
+
+  if (parsed.protocol === 'file:') {
+    if (!loadingFilePath) {
+      return false;
+    }
+    try {
+      const targetFilePath = path.resolve(fileURLToPath(parsed));
+      const expectedLoadingPath = path.resolve(loadingFilePath);
+      return isWindows
+        ? targetFilePath.toLowerCase() === expectedLoadingPath.toLowerCase()
+        : targetFilePath === expectedLoadingPath;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && backendOrigin) {
+    try {
+      const expectedOrigin = new URL(backendOrigin).origin;
+      return parsed.origin === expectedOrigin;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 function buildBackendEnvironment({
   envFile,
   dbPath,
   logDir,
   port = null,
   host = null,
+  sessionToken = undefined,
   sourceEnv = process.env,
 }) {
   const selectedPort = Number(port);
@@ -1805,9 +2047,14 @@ function buildBackendEnvironment({
     normalizeBackendHost(host) || resolveBackendBindHost({ envFile, sourceEnv }),
     DESKTOP_BACKEND_DEFAULT_HOST
   );
+  const resolvedSessionToken =
+    typeof sessionToken === 'string' && sessionToken.trim()
+      ? sessionToken.trim()
+      : ensureDesktopSessionToken();
   const env = {
     ...sourceEnv,
     DSA_DESKTOP_MODE: 'true',
+    [DESKTOP_SESSION_ENV_VAR]: resolvedSessionToken,
     ENV_FILE: envFile,
     DATABASE_PATH: dbPath,
     LOG_DIR: logDir,
@@ -1955,7 +2202,8 @@ function waitForHealth(
   intervalMs = 250,
   requestTimeoutMs = 1500,
   shouldAbort = null,
-  onProgress = null
+  onProgress = null,
+  { expectedSessionToken = '' } = {}
 ) {
   const start = Date.now();
   let attempts = 0;
@@ -2051,13 +2299,30 @@ function waitForHealth(
         attempts,
       });
 
-      activeRequest = http.get(url, (res) => {
+      const challenge = expectedSessionToken
+        ? crypto.randomBytes(16).toString('hex')
+        : '';
+      const onResponse = (res) => {
         if (settled) {
           return;
         }
 
         res.resume();
         if (res.statusCode === 200) {
+          if (expectedSessionToken) {
+            const proofHeader = res.headers?.[DESKTOP_HEALTH_PROOF_HEADER]
+              ?? res.headers?.['X-DSA-Desktop-Health-Proof'];
+            if (!verifyDesktopHealthProof(expectedSessionToken, challenge, proofHeader)) {
+              emitProgress({
+                type: 'probe_identity_mismatch',
+                elapsedMs: Date.now() - start,
+                attempts,
+                statusCode: res.statusCode,
+              });
+              scheduleNext();
+              return;
+            }
+          }
           const readyElapsedMs = Date.now() - start;
           emitProgress({
             type: 'ready',
@@ -2075,7 +2340,15 @@ function waitForHealth(
           statusCode: res.statusCode,
         });
         scheduleNext();
-      });
+      };
+
+      activeRequest = expectedSessionToken
+        ? http.get(
+          url,
+          { headers: { [DESKTOP_HEALTH_CHALLENGE_HEADER]: challenge } },
+          onResponse
+        )
+        : http.get(url, onResponse);
 
       activeRequest.setTimeout(requestTimeoutMs, () => {
         emitProgress({
@@ -2107,16 +2380,29 @@ function waitForHealth(
   });
 }
 
-function startBackend({ port, envFile, dbPath, logDir, host = null }) {
+function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken = undefined }) {
   const backendPath = resolveBackendPath();
   backendStartError = null;
+  isQuittingAfterBackendStop = false;
   const launchStartedAt = Date.now();
   const bindHost = normalizeBackendBindHost(
     normalizeBackendHost(host) || resolveBackendBindHost({ envFile }),
     DESKTOP_BACKEND_DEFAULT_HOST
   );
+  const launchSessionToken =
+    typeof sessionToken === 'string' && sessionToken.trim()
+      ? sessionToken.trim()
+      : rotateDesktopSessionToken();
+  desktopSessionToken = launchSessionToken;
 
-  const env = buildBackendEnvironment({ envFile, dbPath, logDir, port, host: bindHost });
+  const env = buildBackendEnvironment({
+    envFile,
+    dbPath,
+    logDir,
+    port,
+    host: bindHost,
+    sessionToken: launchSessionToken,
+  });
 
   const args = buildBackendArgs({ host: bindHost, port });
   let launchMode = '';
@@ -2187,6 +2473,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null }) {
     mode: launchMode,
     command: launchCommand,
     cwd: launchCwd,
+    sessionToken: launchSessionToken,
   };
 }
 
@@ -2364,12 +2651,15 @@ async function renderDesktopShareImage(
       },
     });
     renderWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    renderWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    const blockUntrustedShareNavigation = (event, navigationUrl) => {
       if (navigationUrl !== targetUrl) {
         event.preventDefault();
       }
-    });
+    };
+    renderWindow.webContents.on('will-navigate', blockUntrustedShareNavigation);
+    renderWindow.webContents.on('will-redirect', blockUntrustedShareNavigation);
 
+    await configureDesktopSessionCookie(renderWindow, targetUrl);
     await renderWindow.loadURL(targetUrl);
     const pageMetrics = await renderWindow.webContents.executeJavaScript(`({
       contentType: document.contentType,
@@ -2534,7 +2824,7 @@ async function maybePromptDesktopUpdate(state) {
   });
 
   if (result.response === 1) {
-    await shell.openExternal(sanitizeReleaseUrl(state.releaseUrl));
+    await openSafeExternalUrl(sanitizeReleaseUrl(state.releaseUrl));
   }
 }
 
@@ -3097,9 +3387,10 @@ async function runDesktopStartupSequence({
     logStartup(`Backend bind host=${backendBindHost}; desktop connect host=${backendConnectHost}`);
 
     const portFindStartedAt = Date.now();
+    desktopBackendOrigin = '';
+    desktopSessionToken = '';
     const port = await findAvailablePort(8000, 8100, backendBindHost);
     logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
-    desktopBackendOrigin = new URL(buildBackendUrl(backendConnectHost, port)).origin;
     logStartup(`App directory=${appDir}`);
 
     const dbPath = path.join(appDir, 'data', 'stock_analysis.db');
@@ -3116,13 +3407,17 @@ async function runDesktopStartupSequence({
       logFilePath: logFilePath || path.join(logDir, 'desktop.log'),
     });
 
+    let launchSessionToken = '';
     try {
       const launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir, host: backendBindHost });
+      launchSessionToken = launchInfo.sessionToken;
       logStartup(`Backend launch mode=${launchInfo.mode}`);
       logStartup(`Backend launch command=${launchInfo.command}`);
       logStartup(`Backend launch cwd=${launchInfo.cwd}`);
       logStartup('Waiting for backend health check');
     } catch (error) {
+      desktopBackendOrigin = '';
+      desktopSessionToken = '';
       logStartup(`Backend launch failed: ${String(error)}`);
       setDesktopStartupState({
         stage: STARTUP_STAGE.ERROR,
@@ -3183,6 +3478,8 @@ async function runDesktopStartupSequence({
       let detail = '';
       if (event.type === 'probe_status') {
         detail = `status=${event.statusCode}`;
+      } else if (event.type === 'probe_identity_mismatch') {
+        detail = 'identity=mismatch';
       } else if (event.type === 'probe_timeout') {
         detail = `probeTimeout=${event.requestTimeoutMs}ms`;
       } else if (event.type === 'probe_error') {
@@ -3219,7 +3516,8 @@ async function runDesktopStartupSequence({
         }
         return null;
       },
-      onHealthProgress
+      onHealthProgress,
+      { expectedSessionToken: launchSessionToken }
     );
     logStartup(`Backend ready in ${healthInfo.elapsedMs}ms (${healthInfo.attempts} probes)`);
 
@@ -3234,6 +3532,8 @@ async function runDesktopStartupSequence({
 
     const mainPageStartedAt = Date.now();
     const mainPageUrl = buildMainPageUrl(port, Date.now(), backendConnectHost);
+    desktopBackendOrigin = new URL(mainPageUrl).origin;
+    await configureDesktopSessionCookie(mainWindow, mainPageUrl, { token: launchSessionToken });
     await mainWindow.loadURL(mainPageUrl);
     logStartup(`Main page loadURL resolved in ${Date.now() - mainPageStartedAt}ms url=${mainPageUrl}`);
     logStartup(`Main UI loaded in ${Date.now() - startupStartedAt}ms`);
@@ -3249,6 +3549,8 @@ async function runDesktopStartupSequence({
     }
     return desktopStartupState;
   } catch (error) {
+    desktopBackendOrigin = '';
+    desktopSessionToken = '';
     logStartup(`Startup failed while waiting for health: ${String(error)}`);
     setDesktopStartupState({
       stage: STARTUP_STAGE.ERROR,
@@ -3279,8 +3581,7 @@ ipcMain.handle('desktop:get-update-state', () => desktopUpdateState);
 ipcMain.handle('desktop:check-for-updates', () => performDesktopUpdateCheck({ manual: true }));
 ipcMain.handle('desktop:install-downloaded-update', () => installDownloadedUpdate());
 ipcMain.handle('desktop:open-release-page', async (_event, releaseUrl) => {
-  await shell.openExternal(sanitizeReleaseUrl(releaseUrl));
-  return true;
+  return openSafeExternalUrl(sanitizeReleaseUrl(releaseUrl));
 });
 ipcMain.handle('desktop:render-share-image', async (event, recordId) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
@@ -3303,9 +3604,193 @@ ipcMain.handle('desktop:open-logs-dir', async (event) => {
   assertMainWindowSender(event, 'Open logs directory');
   return openDesktopLogsDir();
 });
+function sanitizePortfolioAccountFingerprint(raw) {
+  if (raw === 'all') {
+    return 'all';
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const accountId = Number(raw.accountId);
+  if (!Number.isSafeInteger(accountId) || accountId <= 0) {
+    return null;
+  }
+  const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+  const market = typeof raw.market === 'string' ? raw.market.trim().slice(0, 32) : '';
+  const baseCurrency = typeof raw.baseCurrency === 'string' ? raw.baseCurrency.trim().slice(0, 16) : '';
+  const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt.trim().slice(0, 64) : '';
+  const ledgerScope = typeof raw.ledgerScope === 'string' ? raw.ledgerScope.trim().slice(0, 128) : '';
+  const broker = typeof raw.broker === 'string'
+    ? (raw.broker.trim().slice(0, 200) || null)
+    : null;
+  if (!name || !market || !baseCurrency || !createdAt || !ledgerScope) {
+    return null;
+  }
+  return {
+    accountId,
+    name,
+    broker,
+    market,
+    baseCurrency,
+    createdAt,
+    ledgerScope,
+  };
+}
+
+function sanitizePortfolioCostMethod(raw) {
+  if (raw === 'fifo' || raw === 'avg') {
+    return raw;
+  }
+  return null;
+}
+
+function sanitizeDesktopPortfolioPreferences(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { selectedAccount: null, costMethod: null };
+  }
+  return {
+    selectedAccount: sanitizePortfolioAccountFingerprint(raw.selectedAccount),
+    costMethod: sanitizePortfolioCostMethod(raw.costMethod),
+  };
+}
+
+const desktopPortfolioPreferencesSessionOverrides = new Map();
+
+function resolveDesktopPortfolioPreferencesPath(appDir = resolveAppDir()) {
+  return path.join(appDir, DESKTOP_PORTFOLIO_PREFERENCES_FILE);
+}
+
+function readDesktopPortfolioPreferences({ appDir = resolveAppDir(), fsImpl = fs } = {}) {
+  const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
+  const resolvedPath = path.resolve(filePath);
+  const sessionOverride = desktopPortfolioPreferencesSessionOverrides.get(resolvedPath);
+  if (sessionOverride) {
+    return {
+      selectedAccount: sessionOverride.preferences.selectedAccount,
+      costMethod: sessionOverride.preferences.costMethod,
+      writeFailed: true,
+      clearedStale: Boolean(sessionOverride.clearedStale),
+    };
+  }
+  try {
+    if (!fsImpl.existsSync(filePath)) {
+      return { selectedAccount: null, costMethod: null };
+    }
+    const content = fsImpl.readFileSync(filePath, 'utf-8');
+    return sanitizeDesktopPortfolioPreferences(JSON.parse(content));
+  } catch (_error) {
+    return { selectedAccount: null, costMethod: null };
+  }
+}
+
+function matchesDesktopExpectedPortfolioAccount(currentAccount, expectedAccount, rawAllowedScopes) {
+  if (JSON.stringify(currentAccount) === JSON.stringify(expectedAccount)) {
+    return true;
+  }
+  if (
+    !currentAccount
+    || currentAccount === 'all'
+    || !expectedAccount
+    || expectedAccount === 'all'
+    || !Array.isArray(rawAllowedScopes)
+  ) {
+    return false;
+  }
+  const allowedScopes = new Set(
+    rawAllowedScopes
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim().slice(0, 128))
+  );
+  allowedScopes.add(expectedAccount.ledgerScope);
+  return (
+    currentAccount.accountId === expectedAccount.accountId
+    && currentAccount.name === expectedAccount.name
+    && currentAccount.broker === expectedAccount.broker
+    && currentAccount.market === expectedAccount.market
+    && currentAccount.baseCurrency === expectedAccount.baseCurrency
+    && currentAccount.createdAt === expectedAccount.createdAt
+    && allowedScopes.has(currentAccount.ledgerScope)
+  );
+}
+
+function writeDesktopPortfolioPreferences(payload, { appDir = resolveAppDir(), fsImpl = fs } = {}) {
+  const filePath = resolveDesktopPortfolioPreferencesPath(appDir);
+  const resolvedPath = path.resolve(filePath);
+  const current = readDesktopPortfolioPreferences({ appDir, fsImpl });
+  const currentPrefs = {
+    selectedAccount: current.selectedAccount,
+    costMethod: current.costMethod,
+  };
+  const input = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+
+  if (Object.prototype.hasOwnProperty.call(input, 'expectedSelectedAccount')) {
+    const expected = sanitizePortfolioAccountFingerprint(input.expectedSelectedAccount);
+    if (!matchesDesktopExpectedPortfolioAccount(currentPrefs.selectedAccount, expected, input.expectedLedgerScopes)) {
+      return { ok: true, skipped: true, clearedStale: false, preferences: currentPrefs };
+    }
+  }
+
+  const next = {
+    selectedAccount: Object.prototype.hasOwnProperty.call(input, 'selectedAccount')
+      ? sanitizePortfolioAccountFingerprint(input.selectedAccount)
+      : currentPrefs.selectedAccount,
+    costMethod: Object.prototype.hasOwnProperty.call(input, 'costMethod')
+      ? sanitizePortfolioCostMethod(input.costMethod)
+      : currentPrefs.costMethod,
+  };
+
+  const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    ensureDirectory(appDir);
+    fsImpl.writeFileSync(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
+    fsImpl.renameSync(tempPath, filePath);
+    desktopPortfolioPreferencesSessionOverrides.delete(resolvedPath);
+    return { ok: true, skipped: false, clearedStale: false, preferences: next };
+  } catch (error) {
+    try {
+      if (fsImpl.existsSync(tempPath)) {
+        fsImpl.unlinkSync(tempPath);
+      }
+    } catch (_cleanupError) {
+    }
+    let clearedStale = false;
+    try {
+      if (fsImpl.existsSync(filePath)) {
+        fsImpl.unlinkSync(filePath);
+      }
+      clearedStale = !fsImpl.existsSync(filePath);
+    } catch (_evictError) {
+      try {
+        clearedStale = !fsImpl.existsSync(filePath);
+      } catch (_statError) {
+        clearedStale = false;
+      }
+    }
+    desktopPortfolioPreferencesSessionOverrides.set(resolvedPath, {
+      preferences: next,
+      clearedStale,
+    });
+    return {
+      ok: false,
+      skipped: false,
+      clearedStale,
+      error: String(error),
+      preferences: next,
+    };
+  }
+}
+
 ipcMain.handle('desktop:copy-startup-diagnostics', (event) => {
   assertMainWindowSender(event, 'Copy startup diagnostics');
   return copyDesktopStartupDiagnostics();
+});
+ipcMain.handle('desktop:get-portfolio-preferences', (event) => {
+  assertMainWindowSender(event, 'Portfolio preferences read');
+  return readDesktopPortfolioPreferences();
+});
+ipcMain.handle('desktop:set-portfolio-preferences', (event, payload) => {
+  assertMainWindowSender(event, 'Portfolio preferences write');
+  return writeDesktopPortfolioPreferences(payload);
 });
 
 async function createWindow() {
@@ -3418,9 +3903,32 @@ async function createWindow() {
   );
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    void openSafeExternalUrl(url);
     return { action: 'deny' };
   });
+
+  attachDesktopSessionOriginGuard(mainWindow);
+
+  const guardMainWindowNavigation = (event, navigationUrl) => {
+    if (
+      isTrustedMainWindowNavigationUrl(navigationUrl, {
+        backendOrigin: desktopBackendOrigin,
+        loadingFilePath: loadingPath,
+      })
+    ) {
+      return;
+    }
+    event.preventDefault();
+    if (normalizeSafeExternalUrl(navigationUrl)) {
+      void openSafeExternalUrl(navigationUrl);
+    } else {
+      logLine(
+        `[security] blocked untrusted mainWindow navigation: ${redactDiagnosticText(String(navigationUrl || ''))}`
+      );
+    }
+  };
+  mainWindow.webContents.on('will-navigate', guardMainWindowNavigation);
+  mainWindow.webContents.on('will-redirect', guardMainWindowNavigation);
 
   await runDesktopStartupSequence({
     restoreFailed,
@@ -3428,6 +3936,53 @@ async function createWindow() {
     macMigrationResult,
     isRetry: false,
   });
+}
+
+function hasRunningBackendProcess() {
+  return Boolean(
+    backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
+  );
+}
+
+async function handleAppBeforeQuit(
+  event,
+  {
+    timeoutMs = DESKTOP_QUIT_STOP_TIMEOUT_MS,
+    sigkillAfterMs = DESKTOP_QUIT_SIGKILL_AFTER_MS,
+  } = {}
+) {
+  if (isQuittingAfterBackendStop) {
+    return true;
+  }
+  if (!hasRunningBackendProcess()) {
+    if (backendProcess) {
+      clearBackendProcessIfCurrent(backendProcess);
+    }
+    return true;
+  }
+
+  if (event && typeof event.preventDefault === 'function') {
+    event.preventDefault();
+  }
+  if (quitBackendStopInFlight) {
+    return false;
+  }
+
+  quitBackendStopInFlight = true;
+  try {
+    const stopped = await stopBackend({ timeoutMs, sigkillAfterMs });
+    if (!stopped) {
+      logLine(`[shutdown] backend process did not exit within ${timeoutMs}ms; continuing app quit`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logLine(`[shutdown] stopBackend failed during before-quit: ${redactDiagnosticText(message)}`);
+  } finally {
+    quitBackendStopInFlight = false;
+    isQuittingAfterBackendStop = true;
+    app.quit();
+  }
+  return false;
 }
 
 app.whenReady().then(createWindow);
@@ -3439,18 +3994,26 @@ app.on('activate', () => {
 });
 
 app.on('window-all-closed', () => {
-  void stopBackend();
   if (process.platform !== 'darwin') {
     app.quit();
+    return;
   }
+  void stopBackend();
 });
 
-app.on('before-quit', () => {
-  void stopBackend();
+app.on('before-quit', (event) => {
+  void handleAppBeforeQuit(event);
 });
 
 module.exports = {
+  ALLOWED_EXTERNAL_PROTOCOLS,
   DEFAULT_REQUEST_TIMEOUT_MS,
+  DESKTOP_QUIT_SIGKILL_AFTER_MS,
+  DESKTOP_QUIT_STOP_TIMEOUT_MS,
+  DESKTOP_HEALTH_CHALLENGE_HEADER,
+  DESKTOP_HEALTH_PROOF_HEADER,
+  DESKTOP_SESSION_COOKIE_NAME,
+  DESKTOP_SESSION_ENV_VAR,
   GITHUB_OWNER,
   GITHUB_REPO,
   LATEST_RELEASE_API_URL,
@@ -3464,9 +4027,12 @@ module.exports = {
   buildUpdateState,
   backupPackagedRuntimeState,
   backupSqliteDatabaseSync,
+  attachDesktopSessionOriginGuard,
   buildBackendArgs,
   checkForDesktopUpdates,
   compareVersions,
+  computeDesktopHealthProof,
+  configureDesktopSessionCookie,
   copyDesktopStartupDiagnostics,
   evaluateReleaseUpdate,
   buildBackendUrl,
@@ -3477,11 +4043,16 @@ module.exports = {
   findAvailablePort,
   buildMainPageUrl,
   buildDesktopShareImageUrl,
+  handleAppBeforeQuit,
+  isTrustedMainWindowNavigationUrl,
   migrateMacPackagedRuntimeState,
+  normalizeSafeExternalUrl,
   normalizeVersionString,
   openDesktopLogsDir,
+  openSafeExternalUrl,
   parseSemver,
   readEnvFileValue,
+  readDesktopPortfolioPreferences,
   redactDiagnosticText,
   resolveAppDir,
   resolveBackendBindHost,
@@ -3489,13 +4060,25 @@ module.exports = {
   renderDesktopShareImage,
   restorePackagedRuntimeStateFromBackup,
   retryDesktopStartup,
+  rotateDesktopSessionToken,
   sanitizeReleaseUrl,
   startBackend,
   stopBackend,
+  stripDesktopSessionCookieHeader,
+  verifyDesktopHealthProof,
+  waitForHealth,
+  writeDesktopPortfolioPreferences,
+  __getDesktopSessionTokenForTest() {
+    return ensureDesktopSessionToken();
+  },
   __getBackendProcessForTest() {
     return backendProcess;
   },
-  __setBackendProcessForTest,
+  __setBackendProcessForTest(processRef = null) {
+    isQuittingAfterBackendStop = false;
+    quitBackendStopInFlight = false;
+    return __setBackendProcessForTest(processRef);
+  },
   __setMainWindowForTest(mainWindowRef = null) {
     mainWindow = mainWindowRef;
   },

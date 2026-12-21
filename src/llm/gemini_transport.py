@@ -49,6 +49,69 @@ from src.llm.sse import iter_sse_json_events
 
 logger = logging.getLogger(__name__)
 
+_GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+_GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
+    r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
+)
+_GEMINI_4_PLUS_RE = re.compile(
+    r"(?:^|[/.:])gemini-(?:[4-9]|\d{2,})(?:[.\-]|$)"
+)
+_GEMINI_4_CARBON_RE = re.compile(
+    r"(?:^|[/.:])gemini-4-(?:carbon|argon)(?:[.\-]|$)"
+)
+_GEMINI_3_RE = re.compile(
+    r"(?:^|[/.:])gemini-3(?:[.\-]|$)"
+)
+# Only Gemini 3 / 3.0–3.6 Flash models accept thinkingLevel=MINIMAL; Gemini 3.8 Flash
+# and Gemini 3 Pro tiers only accept LOW/MEDIUM/HIGH.
+_GEMINI_3_MINIMAL_FLASH_RE = re.compile(
+    r"(?:^|[/.:])gemini-3(?:\.[0-6])?-flash(?:[.\-]|$)"
+)
+
+
+def _requires_gemini_thought_signature(wire_model: str) -> bool:
+    """Return True for Gemini 3+ / 4+ models that enforce thoughtSignature on functionCall turns."""
+    return bool(_GEMINI_STRICT_THOUGHT_SIGNATURE_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _is_gemini_4_plus(wire_model: str) -> bool:
+    """Return True for Gemini 4+ models that require ``thinkingLevel`` and reject ``thinkingBudget``."""
+    return bool(_GEMINI_4_PLUS_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _is_gemini_4_carbon(wire_model: str) -> bool:
+    """Return True for Gemini 4 Carbon (and Argon alias), which supports LOW/MEDIUM/HIGH without XHIGH."""
+    return bool(_GEMINI_4_CARBON_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _is_gemini_3(wire_model: str) -> bool:
+    """Return True for Gemini 3.x models that use ``thinkingLevel``."""
+    return bool(_GEMINI_3_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _supports_gemini_3_minimal_thinking(wire_model: str) -> bool:
+    """Return True for Gemini 3.0–3.6 Flash models that support ``thinkingLevel=MINIMAL``."""
+    return bool(_GEMINI_3_MINIMAL_FLASH_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _thinking_level_from_legacy_budget(raw_budget: Any) -> Optional[str]:
+    """Map a legacy Gemini 2.5 integer ``thinkingBudget`` to a Gemini 4 ``thinkingLevel``."""
+    if isinstance(raw_budget, bool) or raw_budget is None:
+        return None
+    try:
+        budget = int(raw_budget)
+    except (TypeError, ValueError):
+        return "LOW"
+    if budget < 0:
+        # -1 represented dynamic thinking on Gemini 2.5; omit level so Gemini 4 uses its default.
+        return None
+    if budget <= 1024:
+        return "LOW"
+    if budget <= 4096:
+        return "MEDIUM"
+    return "HIGH"
+
+
 _GEMINI_ALLOWED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
     {
         "generationConfig",
@@ -690,6 +753,27 @@ def build_gemini_payload(
                     user_parts.append(converted)
         _append_gemini_turn(contents, role="user", parts=user_parts)
 
+    # Gemini 3+ / Gemini 4 Hydrogen require a thoughtSignature on the first functionCall
+    # of each model turn. For cross-model replayed tool history whose source signatures
+    # were stripped, attach Google's official bypass sentinel to the first functionCall
+    # part of any model turn lacking a thoughtSignature (never to subsequent parallel
+    # functionCall parts in the same turn).
+    if _requires_gemini_thought_signature(wire_model):
+        for turn in contents:
+            if turn.get("role") != "model":
+                continue
+            parts = turn.get("parts") or []
+            fc_parts = [
+                p
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("functionCall"), Mapping)
+            ]
+            if fc_parts and not any(
+                p.get("thoughtSignature") or p.get("thought_signature")
+                for p in fc_parts
+            ):
+                fc_parts[0]["thoughtSignature"] = _GEMINI_SKIP_THOUGHT_SIGNATURE
+
     body: Dict[str, Any] = {"contents": contents}
     if system_parts:
         body["systemInstruction"] = {"parts": system_parts}
@@ -734,9 +818,39 @@ def build_gemini_payload(
         gen_cfg["thinkingConfig"] = copy.deepcopy(dict(kwargs["thinking_config"]))
     elif "thinkingConfig" not in gen_cfg and kwargs.get("reasoning_effort") is not None:
         effort = str(kwargs["reasoning_effort"]).strip().lower()
-        if wire_model.lower() in {"gemini-4-hydrogen", "gemini-4-neon"}:
-            level = {"none": "low", "off": "low", "disabled": "low", "minimal": "low", "max": "xhigh"}.get(effort, effort)
-            if level in {"low", "medium", "high", "xhigh"}:
+        if _is_gemini_4_plus(wire_model):
+            if _is_gemini_4_carbon(wire_model):
+                level = {
+                    "none": "low",
+                    "off": "low",
+                    "disabled": "low",
+                    "minimal": "low",
+                    "xhigh": "high",
+                    "max": "high",
+                }.get(effort, effort)
+                if level in {"low", "medium", "high"}:
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": level.upper()}
+            else:
+                level = {
+                    "none": "low",
+                    "off": "low",
+                    "disabled": "low",
+                    "minimal": "low",
+                    "max": "xhigh",
+                }.get(effort, effort)
+                if level in {"low", "medium", "high", "xhigh"}:
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": level.upper()}
+        elif _is_gemini_3(wire_model):
+            floor = "minimal" if _supports_gemini_3_minimal_thinking(wire_model) else "low"
+            level = {
+                "none": floor,
+                "off": floor,
+                "disabled": floor,
+                "minimal": floor,
+                "xhigh": "high",
+                "max": "high",
+            }.get(effort, effort)
+            if level in {"minimal", "low", "medium", "high"}:
                 gen_cfg["thinkingConfig"] = {"thinkingLevel": level.upper()}
         elif effort in _GEMINI_REASONING_EFFORT_BUDGETS:
             budget = _GEMINI_REASONING_EFFORT_BUDGETS[effort]
@@ -770,6 +884,31 @@ def build_gemini_payload(
             gen_cfg.update(copy.deepcopy(dict(value)))
         else:
             body[key] = copy.deepcopy(value)
+
+    if _is_gemini_4_plus(wire_model) and isinstance(gen_cfg.get("thinkingConfig"), Mapping):
+        tc = dict(gen_cfg["thinkingConfig"])
+        has_level = "thinkingLevel" in tc or "thinking_level" in tc
+        raw_budget = tc.pop("thinkingBudget", None)
+        raw_snake_budget = tc.pop("thinking_budget", None)
+        if raw_budget is None:
+            raw_budget = raw_snake_budget
+        if raw_budget is not None and not has_level:
+            inferred_level = _thinking_level_from_legacy_budget(raw_budget)
+            if inferred_level is not None:
+                tc["thinkingLevel"] = inferred_level
+        level_key = "thinkingLevel" if "thinkingLevel" in tc else ("thinking_level" if "thinking_level" in tc else None)
+        if level_key is not None and tc.get(level_key) is not None:
+            norm_level = str(tc[level_key]).strip().upper()
+            if norm_level in {"MINIMAL", "NONE", "OFF", "DISABLED"}:
+                tc[level_key] = "LOW"
+            elif _is_gemini_4_carbon(wire_model) and norm_level in {"XHIGH", "MAX"}:
+                tc[level_key] = "HIGH"
+            elif norm_level == "MAX":
+                tc[level_key] = "XHIGH"
+        if tc:
+            gen_cfg["thinkingConfig"] = tc
+        else:
+            gen_cfg.pop("thinkingConfig", None)
 
     if gen_cfg:
         body["generationConfig"] = gen_cfg

@@ -7,9 +7,10 @@ Tools:
 - search_comprehensive_intel: multi-dimensional intelligence search
 """
 
+from concurrent.futures import CancelledError
 import logging
 
-from src.agent.news_evidence import record_news_evidence
+from src.agent.news_evidence import record_news_evidence, record_news_response
 from src.agent.tools.execution import get_tool_stock_identity, is_tool_cancellation_requested
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 from src.core.stock_execution_context import is_current_stock_cancelled
@@ -62,6 +63,16 @@ def _canonical_search_code(stock_code: str) -> str:
     if target.asset_type == ParseStatus.INDEX and target.canonical_id:
         return target.canonical_id
     return canonical_stock_code(normalize_stock_code(raw))
+
+
+def _resolve_search_asset_type(stock_code: str) -> str:
+    identity = get_tool_stock_identity(stock_code)
+    if identity is not None:
+        return str(identity.asset_type or "").strip().lower()
+    from src.services.stock_list_parser import parse_analysis_target
+
+    target = parse_analysis_target(stock_code)
+    return str(target.asset_type or "").strip().lower()
 
 
 def _resolve_search_subject(stock_code: str, stock_name: str) -> tuple[str, str]:
@@ -124,35 +135,55 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
     """Search latest news for a stock."""
     service = _get_search_service()
     query_code, query_name = _resolve_search_subject(stock_code, stock_name)
+    canonical_code = _canonical_search_code(stock_code)
+    asset_type = _resolve_search_asset_type(stock_code)
 
     if not service.is_available:
         return {"error": "No search engine available (no API keys configured)"}
 
     if _stock_run_cancelled():
         return {"error": "Stock analysis timed out before searching news"}
-    response = service.search_stock_news(query_code, query_name, max_results=5)
+    try:
+        response = service.search_stock_news(query_code, query_name, max_results=5)
+    except CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("News search failed (%s)", type(exc).__name__)
+        record_news_evidence(0, failed=True)
+        return {"success": False, "error": "News search failed"}
 
     if _stock_run_cancelled():
-        record_news_evidence(0)
+        record_news_evidence(0, failed=True)
         return {"error": "Stock analysis timed out while searching news"}
 
     if not response.success:
         # 检索已发起但失败：Agent 这一轮没有拿到新闻证据，必须记 0 而不是不记，
         # 否则报告会把「搜过但失败」误报成「未配置搜索渠道」。
-        record_news_evidence(0)
+        record_news_evidence(0, failed=True)
         return {
             "query": response.query,
             "success": False,
-            "error": response.error_message,
+            "error": "News search failed",
         }
-
-    record_news_evidence(len(response.results))
 
     _persist_news_response(
         stock_code=stock_code,
         stock_name=query_name,
         dimension="latest_news",
         response=response,
+    )
+
+    if _stock_run_cancelled():
+        record_news_evidence(0, failed=True)
+        return {"error": "Stock analysis timed out while persisting news"}
+
+    record_news_evidence(len(response.results))
+    record_news_response(
+        "latest_news",
+        response,
+        stock_code=canonical_code,
+        query_code=query_code,
+        asset_type=asset_type,
     )
 
     return {
@@ -204,36 +235,49 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
     """Multi-dimensional intelligence search."""
     service = _get_search_service()
     query_code, query_name = _resolve_search_subject(stock_code, stock_name)
+    canonical_code = _canonical_search_code(stock_code)
+    asset_type = _resolve_search_asset_type(stock_code)
 
     if not service.is_available:
         return {"error": "No search engine available (no API keys configured)"}
 
     if _stock_run_cancelled():
         return {"error": "Stock analysis timed out before searching intelligence"}
-    intel_results = service.search_comprehensive_intel(
-        stock_code=query_code,
-        stock_name=query_name,
-        max_searches=6,
-    )
+    try:
+        intel_results = service.search_comprehensive_intel(
+            stock_code=query_code,
+            stock_name=query_name,
+            max_searches=6,
+        )
+    except CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Intelligence search failed (%s)", type(exc).__name__)
+        record_news_evidence(0, failed=True)
+        return {"error": "Intelligence search failed"}
 
     if _stock_run_cancelled():
-        record_news_evidence(0)
+        record_news_evidence(0, failed=True)
         return {"error": "Stock analysis timed out while searching intelligence"}
 
     if not intel_results:
         # 多维检索已发起但整体没有结果，同样必须记 0（见 _handle_search_stock_news）。
-        record_news_evidence(0)
+        record_news_evidence(0, failed=True)
         return {"error": "Comprehensive intel search returned no results"}
 
     # Format into readable report
     report = service.format_intel_report(intel_results, query_name)
 
-    # 本次真正交给 Agent 的证据条数，按维度累计后一次性记录。
+    # 本次真正交给 Agent 的证据条数，按维度累计后在工具完成且未取消时一次性提交。
     evidence_count = 0
 
     # Also return structured data
     dimensions = {}
+    captured_for_commit = []
     for dim_name, response in intel_results.items():
+        if _stock_run_cancelled():
+            record_news_evidence(0, failed=True)
+            return {"error": "Stock analysis timed out while persisting intelligence"}
         if response and response.success:
             evidence_count += len(response.results)
             _persist_news_response(
@@ -242,6 +286,10 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
                 dimension=dim_name,
                 response=response,
             )
+            if _stock_run_cancelled():
+                record_news_evidence(0, failed=True)
+                return {"error": "Stock analysis timed out while persisting intelligence"}
+            captured_for_commit.append((dim_name, response))
             dimensions[dim_name] = {
                 "query": response.query,
                 "results_count": len(response.results),
@@ -255,7 +303,21 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
                 ],
             }
 
-    record_news_evidence(evidence_count)
+    if _stock_run_cancelled():
+        record_news_evidence(0, failed=True)
+        return {"error": "Stock analysis timed out while searching intelligence"}
+
+    record_news_evidence(evidence_count, failed=len(dimensions) < len(intel_results))
+    if not dimensions:
+        return {"error": "All intelligence searches failed", "report": report, "dimensions": {}}
+    for dim_name, response in captured_for_commit:
+        record_news_response(
+            dim_name,
+            response,
+            stock_code=canonical_code,
+            query_code=query_code,
+            asset_type=asset_type,
+        )
 
     return {
         "report": report,

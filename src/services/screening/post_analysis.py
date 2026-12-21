@@ -90,6 +90,7 @@ def run_post_analyzers(
     config: Config,
     max_picks: int | None = None,
     scorecard_profile: dict[str, object] | None = None,
+    analysis_skills: list[str] | None = None,
 ) -> tuple[list[Pick], list[str]]:
     """Run selected post analyzers and re-rank by final_score.
 
@@ -108,7 +109,13 @@ def run_post_analyzers(
     for analyzer in analyzer_names:
         if analyzer == "dsa":
             max_count = max_picks or config.post_analysis_max_picks
-            result, messages = _run_dsa_analyzer(result, run_id=run_id, config=config, max_picks=max_count)
+            result, messages = _run_dsa_analyzer(
+                result,
+                run_id=run_id,
+                config=config,
+                max_picks=max_count,
+                analysis_skills=analysis_skills,
+            )
         elif analyzer == "scorecard":
             result, messages = _run_scorecard_analyzer(
                 result,
@@ -137,6 +144,7 @@ def _run_dsa_analyzer(
     run_id: str,
     config: Config,
     max_picks: int,
+    analysis_skills: list[str] | None = None,
 ) -> tuple[list[Pick], list[str]]:
     if not config.dsa_api_url:
         raise ValueError("post analyzer 'dsa' requested but DSA_API_URL is not configured")
@@ -153,6 +161,7 @@ def _run_dsa_analyzer(
         timeout_sec=config.dsa_timeout_sec,
         force_refresh=config.dsa_force_refresh,
         notify=config.dsa_notify,
+        analysis_skills=analysis_skills,
     )
     analyzed = apply_dsa_overlay(analyzed)
     for pick in analyzed:
@@ -236,17 +245,25 @@ def _run_external_http_analyzer(
     if not isinstance(items, list):
         raise ValueError("external_http analyzer response must be a list or contain ranked=list")
 
+    from src.services.screening.normalize import canonical_ticker_match_key
+
     # Only accept results for candidates sent in this request. A remote service
     # must not be able to mutate scores or risk flags for candidates beyond the
     # configured operational cap by returning an extra or stale code.
-    by_code = {_normalize_code(pick.code): pick for pick in attempted_picks}
+    by_code = {
+        key: pick
+        for pick in attempted_picks
+        if (key := canonical_ticker_match_key(pick.code))
+    }
     completed_codes: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             continue
-        code = _normalize_code(item.get("code", ""))
-        pick = by_code.get(code)
-        if pick is None or code in completed_codes:
+        match_key = canonical_ticker_match_key(item.get("code", ""))
+        if not match_key:
+            continue
+        pick = by_code.get(match_key)
+        if pick is None or match_key in completed_codes:
             continue
         delta = _safe_float(item.get("score_delta"), 0.0)
         summary = str(item.get("summary") or "").strip()
@@ -265,14 +282,14 @@ def _run_external_http_analyzer(
             tags=tags,
         )
 
-        completed_codes.add(code)
+        completed_codes.add(match_key)
 
     # A submitted candidate omitted from a syntactically valid response was
     # attempted but not analyzed. Record that explicitly instead of leaving a
     # missing status that downstream consumers cannot distinguish from an
     # analyzer that never ran.
     for pick in attempted_picks:
-        if _normalize_code(pick.code) not in completed_codes:
+        if canonical_ticker_match_key(pick.code) not in completed_codes:
             _record_post_result(
                 pick,
                 "external_http",

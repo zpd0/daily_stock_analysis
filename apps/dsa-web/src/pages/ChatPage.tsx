@@ -63,7 +63,6 @@ const QUICK_QUESTIONS: Array<{
 ];
 
 const MAX_SELECTED_SKILLS = 3;
-const CONTEXT_COMPRESSION_CONFIG_KEY = 'AGENT_CONTEXT_COMPRESSION_ENABLED';
 
 const isStageDoneSuccessful = (status?: string): boolean => {
   if (!status) return true;
@@ -103,17 +102,10 @@ const ChatPage: React.FC = () => {
     messageKey: 'chat.sendSuccessMessage' | 'chat.sendFailedMessage';
     rawMessage?: string;
   } | null>(null);
-  const [contextCompressionEnabled, setContextCompressionEnabled] = useState(false);
-  const [contextCompressionLoaded, setContextCompressionLoaded] = useState(false);
-  const [contextCompressionSaving, setContextCompressionSaving] = useState(false);
-  const [contextCompressionConfigVersion, setContextCompressionConfigVersion] = useState('');
-  const [contextCompressionMaskToken, setContextCompressionMaskToken] = useState('******');
-  const [contextCompressionError, setContextCompressionError] = useState<{
-    message: string | null;
-    fallbackKey: 'chat.contextCompressionReadError' | 'chat.contextCompressionSaveError';
-  } | null>(null);
   const [copyStatusByMessage, setCopyStatusByMessage] = useState<Record<string, 'copied' | 'failed'>>({});
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const [hasNewReplyBelow, setHasNewReplyBelow] = useState(false);
+  const [hasNewProgressBelow, setHasNewProgressBelow] = useState(false);
   const [watchlistCodes, setWatchlistCodes] = useState<string[]>([]);
   const [isWatchlistActioning, setIsWatchlistActioning] = useState(false);
   const [watchlistMessage, setWatchlistMessage] = useState<{
@@ -137,7 +129,21 @@ const ChatPage: React.FC = () => {
   const followUpHydrationTokenRef = useRef(0);
   const followUpContextRef = useRef<ChatFollowUpContext | null>(null);
   const shouldStickToBottomRef = useRef(true);
+  const hasConversationContentRef = useRef(false);
   const pendingScrollBehaviorRef = useRef<ScrollBehavior>('auto');
+  const contentSnapshotRef = useRef<{
+    sessionId: string | null;
+    messageCount: number;
+    lastMessageId: string | null;
+    lastContentLength: number;
+    progressCount: number;
+  }>({
+    sessionId: null,
+    messageCount: 0,
+    lastMessageId: null,
+    lastContentLength: 0,
+    progressCount: 0,
+  });
   const agentStatusRequestIdRef = useRef(0);
 
   // Get localized text matching active UI language
@@ -267,6 +273,13 @@ const ChatPage: React.FC = () => {
   const selectedSkillIds = sessionSelectedSkillIds ?? defaultSkillIds;
 
   const activeStockCode = activeStockContext?.stock_code ?? null;
+  const hasConversationContent = messages.length > 0 || progressSteps.length > 0 || loading;
+  hasConversationContentRef.current = hasConversationContent;
+  const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const lastMessageId = lastMessage?.id ?? null;
+  const lastContentLength = lastMessage?.content.length ?? 0;
+  const progressCount = progressSteps.length;
+  const hasNewMessagesBelow = hasNewReplyBelow || (hasNewProgressBelow && progressCount > 0);
 
   const syncScrollState = useCallback(() => {
     const viewport = messagesViewportRef.current;
@@ -277,17 +290,25 @@ const ChatPage: React.FC = () => {
       scrollHeight: viewport.scrollHeight,
     });
     shouldStickToBottomRef.current = nearBottom;
-    setShowJumpToBottom((prev) => (nearBottom ? false : prev));
+    if (nearBottom) {
+      setShowJumpToBottom(false);
+      setHasNewReplyBelow(false);
+      setHasNewProgressBelow(false);
+    } else if (hasConversationContentRef.current) {
+      setShowJumpToBottom(true);
+    }
   }, []);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
-    messagesEndRef.current?.scrollIntoView({ behavior });
+    messagesEndRef.current?.scrollIntoView({ behavior, block: 'nearest' });
   }, []);
 
   const requestScrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     shouldStickToBottomRef.current = true;
     pendingScrollBehaviorRef.current = behavior;
     setShowJumpToBottom(false);
+    setHasNewReplyBelow(false);
+    setHasNewProgressBelow(false);
   }, []);
 
   const handleMessagesScroll = useCallback(() => {
@@ -301,15 +322,52 @@ const ChatPage: React.FC = () => {
   }, [sessionId]);
 
   useEffect(() => {
-    syncScrollState();
+    if (!shouldStickToBottomRef.current) {
+      syncScrollState();
+    }
   }, [syncScrollState, sessionId]);
 
   useEffect(() => {
+    const prevSnapshot = contentSnapshotRef.current;
+    const isSameSession = prevSnapshot.sessionId === sessionId;
+    const didContentAdvance =
+      isSameSession &&
+      (messages.length > prevSnapshot.messageCount ||
+        (messages.length === prevSnapshot.messageCount &&
+          messages.length > 0 &&
+          (lastMessageId !== prevSnapshot.lastMessageId ||
+            lastContentLength > prevSnapshot.lastContentLength)));
+    contentSnapshotRef.current = {
+      sessionId,
+      messageCount: messages.length,
+      lastMessageId,
+      lastContentLength,
+      progressCount,
+    };
+
+    if (!isSameSession) {
+      setHasNewReplyBelow(false);
+      setHasNewProgressBelow(false);
+    }
+
+    if (!hasConversationContent) {
+      setShowJumpToBottom(false);
+      setHasNewReplyBelow(false);
+      setHasNewProgressBelow(false);
+      return;
+    }
     const behavior = pendingScrollBehaviorRef.current;
     const shouldAutoScroll = shouldStickToBottomRef.current;
     if (!shouldAutoScroll) {
-      if (messages.length > 0 || progressSteps.length > 0 || loading) {
-        setShowJumpToBottom(true);
+      setShowJumpToBottom(true);
+      if (didContentAdvance) {
+        setHasNewReplyBelow(true);
+      }
+      // Ephemeral progress can disappear on timeout without a new reply.
+      if (isSameSession && progressCount > prevSnapshot.progressCount) {
+        setHasNewProgressBelow(true);
+      } else if (progressCount === 0) {
+        setHasNewProgressBelow(false);
       }
       return;
     }
@@ -320,7 +378,17 @@ const ChatPage: React.FC = () => {
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [messages, progressSteps, loading, sessionId, scrollToBottom]);
+  }, [
+    hasConversationContent,
+    messages,
+    progressSteps,
+    loading,
+    sessionId,
+    scrollToBottom,
+    lastMessageId,
+    lastContentLength,
+    progressCount,
+  ]);
 
   useEffect(() => {
     if (!loading) {
@@ -374,83 +442,6 @@ const ChatPage: React.FC = () => {
   useEffect(() => {
     void loadAgentStatus();
   }, [loadAgentStatus]);
-
-  useEffect(() => {
-    let active = true;
-
-    void systemConfigApi.getConfig(false)
-      .then((config) => {
-        if (!active) {
-          return;
-        }
-        const enabledItem = config.items.find((item) => item.key === CONTEXT_COMPRESSION_CONFIG_KEY);
-        setContextCompressionEnabled(String(enabledItem?.value ?? '').trim().toLowerCase() === 'true');
-        setContextCompressionConfigVersion(config.configVersion);
-        setContextCompressionMaskToken(config.maskToken || '******');
-        setContextCompressionLoaded(true);
-        setContextCompressionError(null);
-      })
-      .catch((error) => {
-        if (!active) {
-          return;
-        }
-        const parsed = getParsedApiError(error);
-        setContextCompressionLoaded(false);
-        setContextCompressionError({
-          message: parsed.message || null,
-          fallbackKey: 'chat.contextCompressionReadError',
-        });
-        console.error('Failed to load context compression setting:', error);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const updateContextCompressionEnabled = useCallback(
-    async (nextEnabled: boolean) => {
-      if (!contextCompressionLoaded || contextCompressionSaving) {
-        return;
-      }
-
-      const previousEnabled = contextCompressionEnabled;
-      setContextCompressionEnabled(nextEnabled);
-      setContextCompressionSaving(true);
-      setContextCompressionError(null);
-
-      try {
-        const result = await systemConfigApi.update({
-          configVersion: contextCompressionConfigVersion,
-          maskToken: contextCompressionMaskToken,
-          reloadNow: true,
-          items: [
-            {
-              key: CONTEXT_COMPRESSION_CONFIG_KEY,
-              value: nextEnabled ? 'true' : 'false',
-            },
-          ],
-        });
-        setContextCompressionConfigVersion(result.configVersion || contextCompressionConfigVersion);
-      } catch (error) {
-        const parsed = getParsedApiError(error);
-        setContextCompressionEnabled(previousEnabled);
-        setContextCompressionError({
-          message: parsed.message || null,
-          fallbackKey: 'chat.contextCompressionSaveError',
-        });
-      } finally {
-        setContextCompressionSaving(false);
-      }
-    },
-    [
-      contextCompressionConfigVersion,
-      contextCompressionEnabled,
-      contextCompressionLoaded,
-      contextCompressionMaskToken,
-      contextCompressionSaving,
-    ],
-  );
 
   const availableSkillIds = new Set(skills.map((skill) => skill.id));
   const quickQuestions = QUICK_QUESTIONS.filter((question) => availableSkillIds.size === 0 || availableSkillIds.has(question.skill));
@@ -792,8 +783,11 @@ const ChatPage: React.FC = () => {
     if (last.type === 'thinking') return last.message || t('chat.stageThinking');
     if (last.type === 'tool_start')
       return `${last.display_name || last.tool}...`;
-    if (last.type === 'tool_done')
-      return t('chat.stageToolDone', { tool: last.display_name || last.tool || '' });
+    if (last.type === 'tool_done') {
+      const doneText = t('chat.stageToolDone', { tool: last.display_name || last.tool || '' });
+      const summary = typeof last.summary === 'string' ? last.summary.trim() : '';
+      return summary ? `${doneText} · ${summary}` : doneText;
+    }
     if (last.type === 'stage_start')
       return last.message || `Starting ${last.stage || 'stage'}...`;
     if (last.type === 'stage_done')
@@ -888,13 +882,24 @@ const ChatPage: React.FC = () => {
         } else {
           text = step.message || step.type;
         }
+        const stepSummary =
+          step.type === 'tool_done' && typeof step.summary === 'string'
+            ? step.summary.trim()
+            : '';
         return (
           <div
             key={idx}
             className={cn('chat-progress-item', statusClass)}
           >
             <span className={cn('chat-progress-dot', iconClass)} />
-            <span className="leading-relaxed">{text}</span>
+            <span className="leading-relaxed">
+              {text}
+              {stepSummary ? (
+                <span className="ml-1.5 font-mono text-[11px] text-muted-text/80">
+                  · {stepSummary}
+                </span>
+              ) : null}
+            </span>
           </div>
         );
       })}
@@ -1011,7 +1016,7 @@ const ChatPage: React.FC = () => {
   return (
     <div
       data-testid="chat-workspace"
-      className="flex h-[calc(100vh-5rem)] w-full min-w-0 gap-4 overflow-hidden sm:h-[calc(100vh-5.5rem)] lg:h-[calc(100vh-2rem)]"
+      className="flex h-[calc(100vh-5rem)] w-full min-w-0 gap-4 overflow-hidden sm:h-[calc(100vh-5.5rem)] lg:h-[calc(100vh-4.5rem)]"
     >
       {/* Desktop sidebar */}
       <div className="hidden h-full w-64 flex-shrink-0 flex-col overflow-hidden rounded-[1.25rem] border border-white/8 bg-card/82 shadow-soft-card md:flex">
@@ -1049,8 +1054,8 @@ const ChatPage: React.FC = () => {
       {/* Main chat area */}
       <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
         <header className="mb-4 flex-shrink-0 space-y-3">
-          <div className="flex items-start justify-between gap-4">
-            <h1 className="text-2xl font-bold text-foreground flex items-center gap-2">
+          <div className="flex items-start justify-between gap-2 sm:gap-4">
+            <h1 className="flex flex-wrap items-center gap-2 text-xl font-bold text-foreground sm:text-2xl">
               <button
                 onClick={() => setSidebarOpen(true)}
                 className="md:hidden p-1.5 -ml-1 rounded-lg hover:bg-hover transition-colors text-secondary-text hover:text-foreground"
@@ -1071,7 +1076,7 @@ const ChatPage: React.FC = () => {
                 </svg>
               </button>
               <svg
-                className="w-6 h-6 text-cyan"
+                className="hidden h-6 w-6 text-cyan sm:block"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -1083,7 +1088,7 @@ const ChatPage: React.FC = () => {
                   d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"
                 />
               </svg>
-              {t('chat.title')}
+              <span className="whitespace-nowrap">{t('chat.title')}</span>
               {agentStatus ? (
                 <Badge
                   variant={agentStatus.errorCode === 'backend_removed' ? 'warning' : 'history'}
@@ -1116,7 +1121,7 @@ const ChatPage: React.FC = () => {
                           d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
                         />
                       </svg>
-                      {t('chat.exportSession')}
+                      <span className="hidden sm:inline">{t('chat.exportSession')}</span>
                     </Button>
                   </span>
                 </Tooltip>
@@ -1204,13 +1209,17 @@ const ChatPage: React.FC = () => {
 
         <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden border border-white/6 bg-card/78 glass-card">
           {/* Messages */}
-          <ScrollArea
-            className="relative z-10 flex-1"
-            viewportRef={messagesViewportRef}
-            onScroll={handleMessagesScroll}
-            viewportClassName="space-y-6 p-4 md:p-6"
-            testId="chat-message-scroll"
+          <div
+            className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+            data-testid="chat-message-region"
           >
+            <ScrollArea
+              className="relative z-10 flex-1"
+              viewportRef={messagesViewportRef}
+              onScroll={handleMessagesScroll}
+              viewportClassName="space-y-6 p-4 md:p-6"
+              testId="chat-message-scroll"
+            >
             {messages.length === 0 && !loading ? (
               <div className="flex h-full items-center justify-center">
                 <EmptyState
@@ -1373,39 +1382,46 @@ const ChatPage: React.FC = () => {
             )}
 
             <div ref={messagesEndRef} />
-          </ScrollArea>
+            </ScrollArea>
 
-          {showJumpToBottom && (
-            <div className="pointer-events-none absolute bottom-[5.75rem] right-4 z-20 md:bottom-24 md:right-6">
-              <button
-                type="button"
-                className="pointer-events-auto chat-copy-btn shadow-soft-card"
-                onClick={() => {
-                  requestScrollToBottom('smooth');
-                  scrollToBottom('smooth');
-                }}
-                aria-label={t('chat.jumpLatestAria')}
+            {showJumpToBottom && (
+              <div
+                className="pointer-events-none absolute bottom-3 right-4 z-30 md:bottom-4 md:right-6"
+                data-testid="chat-jump-bottom-anchor"
               >
-                <svg
-                  className="h-3.5 w-3.5"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
+                <button
+                  type="button"
+                  className="pointer-events-auto chat-copy-btn shadow-soft-card"
+                  onClick={() => {
+                    requestScrollToBottom('smooth');
+                    scrollToBottom('smooth');
+                  }}
+                  aria-label={t(hasNewMessagesBelow ? 'chat.jumpLatestAria' : 'chat.jumpToBottom')}
                 >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M19 14l-7 7m0 0l-7-7m7 7V3"
-                  />
-                </svg>
-                {t('chat.jumpLatest')}
-              </button>
-            </div>
-          )}
+                  <svg
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M19 14l-7 7m0 0l-7-7m7 7V3"
+                    />
+                  </svg>
+                  {t(hasNewMessagesBelow ? 'chat.jumpLatest' : 'chat.jumpToBottom')}
+                </button>
+              </div>
+            )}
+          </div>
 
           {/* Input area */}
-          <div className="border-t border-white/6 bg-card/88 p-4 md:p-6 relative z-20">
+          <div
+            className="border-t border-white/6 bg-card/88 p-4 md:p-6 relative z-20"
+            data-testid="chat-input-region"
+          >
             <div className="space-y-3">
               {chatError ? <ApiErrorAlert error={chatError.code === 'backend_removed'
                 ? { ...chatError, title: t('settings.agentBackendRemovedLabel'), message: t('settings.agentBackendRemoved') }
@@ -1463,41 +1479,6 @@ const ChatPage: React.FC = () => {
                   variant="info"
                   title={t('chat.followUpLoadingTitle')}
                   message={t('chat.followUpLoadingMessage')}
-                  className="rounded-xl px-3 py-2 text-xs shadow-none"
-                />
-              ) : null}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/6 bg-surface/25 px-3 py-2">
-                <label
-                  className={cn(
-                    'inline-flex items-center gap-2 text-sm',
-                    contextCompressionLoaded && !contextCompressionSaving
-                      ? 'cursor-pointer text-foreground'
-                      : 'cursor-not-allowed text-muted-text',
-                  )}
-                >
-                  <input
-                    type="checkbox"
-                    checked={contextCompressionEnabled}
-                    disabled={!contextCompressionLoaded || contextCompressionSaving}
-                    onChange={(event) => void updateContextCompressionEnabled(event.target.checked)}
-                    className="chat-skill-checkbox"
-                  />
-                  <span className="font-medium">{t('chat.contextCompressionLabel')}</span>
-                  <span className="text-xs text-muted-text">{t('chat.contextCompressionHint')}</span>
-                </label>
-                <span className="text-xs text-muted-text">
-                  {contextCompressionSaving
-                    ? t('chat.contextCompressionSaving')
-                    : contextCompressionEnabled
-                      ? t('common.enabled')
-                      : t('common.disabled')}
-                </span>
-              </div>
-              {contextCompressionError ? (
-                <InlineAlert
-                  variant="danger"
-                  title={t('chat.contextCompressionErrorTitle')}
-                  message={contextCompressionError.message || t(contextCompressionError.fallbackKey)}
                   className="rounded-xl px-3 py-2 text-xs shadow-none"
                 />
               ) : null}

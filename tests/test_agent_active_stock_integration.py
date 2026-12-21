@@ -1840,7 +1840,8 @@ def test_legacy_history_read_preserves_existing_stock_and_index_cache_routes(db,
         assert set(frame["close"]) == {price}
 
 
-def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, monkeypatch):
+@pytest.mark.parametrize("target_day,bar_day", [(9, "2026-10-09"), (6, "2026-09-30")])
+def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, monkeypatch, target_day, bar_day):
     from datetime import date, timedelta
     import pandas as pd
     from data_provider.base import DataFetcherManager
@@ -1850,7 +1851,9 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
     from src.agent.tools.registry import ToolRegistry
     from src.services import history_loader, stock_list_parser
 
-    target = date(2026, 10, 6)
+    # A frozen National Day holiday can only return the preceding session's close.
+    target = date(2026, 10, target_day)
+    bar_date = date.fromisoformat(bar_day)
     registry = stock_list_parser.default_index_registry()
     identity = StockIdentity.from_code("sh000001", registry)
     stock_bars = pd.DataFrame([{"date": target - timedelta(days=i), "close": 111} for i in range(30)])
@@ -1864,7 +1867,11 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
 
     def fetch_index(parsed, **kwargs):
         calls.append(parsed)
-        return pd.DataFrame([{"date": target, "close": 333}]), "controlled-index"
+        rows = [{"date": bar_date, "close": 333}]
+        if target != bar_date:
+            # A provider may append a non-final quote at the requested cutoff.
+            rows.append({"date": target, "close": 444})
+        return pd.DataFrame(rows), "controlled-index"
 
     monkeypatch.setattr(manager, "_get_cn_index_daily_data", fetch_index)
 
@@ -1891,7 +1898,8 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
     assert [(item.asset_type, item.canonical_id) for item in calls] == [("index", "sh000001")]
     assert json.loads(result[1])["data"][0]["close"] == 333
     assert {row.close for row in db.get_data_range("000001", target - timedelta(days=40), target)} == {111}
-    assert [row.close for row in db.get_data_range("sh000001", target - timedelta(days=40), target)] == [333]
+    saved = db.get_data_range("sh000001", target - timedelta(days=40), target)
+    assert [(row.date, row.close) for row in saved] == [(bar_date, 333)]
 
 
 @pytest.mark.parametrize("arch", ["single", "multi"])
@@ -2284,16 +2292,97 @@ def test_legacy_prepare_deletion_during_compression_cannot_rebind_request(db, ch
     assert db.get_conversation_summary(sid) is None
 
 
-@pytest.fixture
-def bundled_chat_stock_index(tmp_path, monkeypatch):
-    """Use the shipped catalogue, including real cross-stock short aliases."""
+_BUNDLED_INDEX_CACHE_KEYS = (
+    "_STOCK_INDEX_CACHE",
+    "_STOCK_CODE_LOOKUP_CACHE",
+    "_STOCK_CODE_CANDIDATES_CACHE",
+    "_ACTIVE_INDEX_ROWS_CACHE",
+    "_CHAT_INDEX_PAYLOAD_CACHE",
+    "_CHAT_STOCK_LOOKUP_CACHE",
+    "_REMOTE_INDEX_VALIDITY_CACHE",
+)
+
+
+def _freeze_value(value):
+    from types import MappingProxyType
+
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_value(v) for v in value)
+    return value
+
+
+def _prepare_frozen_snapshot(loader):
+    raw = {k: getattr(loader, k) for k in _BUNDLED_INDEX_CACHE_KEYS}
+    frozen = {}
+    for key, val in raw.items():
+        if key == "_CHAT_STOCK_LOOKUP_CACHE" and isinstance(val, dict):
+            frozen[key] = {
+                sub_k: (sub_v if sub_k == "index_rows" else _freeze_value(sub_v))
+                for sub_k, sub_v in val.items()
+            }
+        elif key == "_ACTIVE_INDEX_ROWS_CACHE" and isinstance(val, list):
+            frozen[key] = val  # 33 rows: deep-copied per test to keep list type
+        else:
+            frozen[key] = _freeze_value(val)
+    return frozen
+
+
+def _instantiate_isolated_snapshot(frozen):
+    import copy
+    from types import MappingProxyType
+
+    out = {}
+    for key, val in frozen.items():
+        if key == "_CHAT_STOCK_LOOKUP_CACHE" and isinstance(val, dict):
+            out[key] = MappingProxyType({
+                sub_k: (copy.deepcopy(sub_v) if sub_k == "index_rows" else sub_v)
+                for sub_k, sub_v in val.items()
+            })
+        elif key == "_ACTIVE_INDEX_ROWS_CACHE" and isinstance(val, list):
+            out[key] = copy.deepcopy(val)
+        else:
+            out[key] = val
+    return out
+
+
+@pytest.fixture(scope="module")
+def _bundled_stock_index_snapshot(tmp_path_factory):
+    """Parse and freeze the shipped 3.2MB stocks.index.json once per module."""
     from pathlib import Path
     from src.data import stock_index_loader
 
     bundled = Path(__file__).resolve().parents[1] / "apps/dsa-web/public/stocks.index.json"
+    absent = tmp_path_factory.mktemp("bundled_index_absent") / "absent.json"
+    orig_candidates = stock_index_loader.get_stock_index_candidate_paths
+    orig_remote = stock_index_loader.get_remote_stock_index_cache_path
     stock_index_loader.clear_stock_index_cache()
+    stock_index_loader.get_stock_index_candidate_paths = lambda: (bundled,)
+    stock_index_loader.get_remote_stock_index_cache_path = lambda: absent
+    try:
+        stock_index_loader.get_chat_stock_lookup()
+        stock_index_loader._load_active_index_rows()
+        snapshot = _prepare_frozen_snapshot(stock_index_loader)
+    finally:
+        stock_index_loader.get_stock_index_candidate_paths = orig_candidates
+        stock_index_loader.get_remote_stock_index_cache_path = orig_remote
+        stock_index_loader.clear_stock_index_cache()
+    return bundled, snapshot
+
+
+@pytest.fixture
+def bundled_chat_stock_index(tmp_path, monkeypatch, _bundled_stock_index_snapshot):
+    """Use the shipped catalogue, including real cross-stock short aliases."""
+    from src.data import stock_index_loader
+
+    bundled, snapshot = _bundled_stock_index_snapshot
     monkeypatch.setattr(stock_index_loader, "get_stock_index_candidate_paths", lambda: (bundled,))
     monkeypatch.setattr(stock_index_loader, "get_remote_stock_index_cache_path", lambda: tmp_path / "absent.json")
+    for key, val in _instantiate_isolated_snapshot(snapshot).items():
+        setattr(stock_index_loader, key, val)
     yield
     stock_index_loader.clear_stock_index_cache()
 

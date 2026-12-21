@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const Module = require('node:module');
+const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -8,6 +9,41 @@ const os = require('node:os');
 const path = require('node:path');
 
 const POSIX_PATH_DELIMITER = ':';
+
+function computeTestHealthProof(sessionToken, challenge) {
+  return crypto
+    .createHmac('sha256', String(sessionToken))
+    .update(`dsa-desktop-health-v1:${challenge}`)
+    .digest('hex');
+}
+
+function createVerifiedHealthHttpMock(getSessionToken) {
+  return {
+    get: (_url, optionsOrCallback, maybeCallback) => {
+      const hasOptions = typeof optionsOrCallback === 'object' && optionsOrCallback !== null;
+      const options = hasOptions ? optionsOrCallback : {};
+      const onResponse = hasOptions ? maybeCallback : optionsOrCallback;
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.setTimeout = () => undefined;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        const challenge = options.headers?.['X-DSA-Desktop-Challenge'] || '';
+        const token = typeof getSessionToken === 'function' ? getSessionToken() : '';
+        res.headers = challenge && token
+          ? { 'x-dsa-desktop-health-proof': computeTestHealthProof(token, challenge) }
+          : {};
+        res.resume = () => undefined;
+        onResponse(res);
+      });
+      return req;
+    },
+  };
+}
 
 function loadMainModule(t, options = {}) {
   const originalLoad = Module._load;
@@ -979,6 +1015,7 @@ test('desktop update backup list includes WAL and SHM artifacts', (t) => {
   const mainModule = loadMainModule(t);
   const files = mainModule.DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES || [];
   assert.equal(Array.isArray(files), true);
+  assert.ok(files.includes('portfolio-preferences.json'));
   assert.ok(files.includes(path.join('data', 'stock_analysis.db')));
   assert.ok(files.includes(path.join('data', 'stock_analysis.db-wal')));
   assert.ok(files.includes(path.join('data', 'stock_analysis.db-shm')));
@@ -1649,7 +1686,8 @@ for (const failure of ['retired backup deletion', 'backup retirement', 'partial 
     if (failure !== 'retired backup deletion') {
       // If we cannot record that the snapshot is retired, startup must not
       // start the backend before a safe retry.
-      assert.ok(result.failed.some((msg) => msg.startsWith('data/stock_analysis.db') && msg.includes('rename blocked')));
+      const expectedDbPrefix = path.join('data', 'stock_analysis.db');
+      assert.ok(result.failed.some((msg) => msg.startsWith(expectedDbPrefix) && msg.includes('rename blocked')));
       assert.ok(attempted);
       assert.equal(fs.existsSync(manifestPath), true);
       assert.deepEqual(mainModule.restorePackagedRuntimeStateFromBackup().failed, []);
@@ -2168,20 +2206,8 @@ test('createWindow startup path does not throw ReferenceError after restore resu
     },
   };
 
-  const fakeHttp = {
-    get: (_url, onResponse) => {
-      const request = new EventEmitter();
-      const response = new EventEmitter();
-      request.setTimeout = () => undefined;
-      request.destroy = () => undefined;
-      response.statusCode = 200;
-      response.resume = () => undefined;
-      process.nextTick(() => {
-        onResponse(response);
-      });
-      return request;
-    },
-  };
+  let latestSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => latestSpawnedToken);
 
   if (originalResourcesPathDescriptor) {
     Object.defineProperty(process, 'resourcesPath', {
@@ -2208,7 +2234,10 @@ test('createWindow startup path does not throw ReferenceError after restore resu
     http: fakeHttp,
     net: fakeNet,
     childProcess: {
-      spawn: () => fakeBackendProcess,
+      spawn: (_cmd, _args, options) => {
+        latestSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
+        return fakeBackendProcess;
+      },
     },
     app: {
       isPackaged: true,
@@ -2563,23 +2592,8 @@ test('startup failure enters error stage and retry-startup recovers to ready', a
     },
   };
 
-  const fakeHttp = {
-    get: (_url, callback) => {
-      const req = new EventEmitter();
-      req.destroyed = false;
-      req.setTimeout = () => undefined;
-      req.destroy = () => {
-        req.destroyed = true;
-      };
-      process.nextTick(() => {
-        const res = new EventEmitter();
-        res.statusCode = 200;
-        res.resume = () => undefined;
-        callback(res);
-      });
-      return req;
-    },
-  };
+  let retrySpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => retrySpawnedToken);
 
   function fakeBrowserWindow() {
     return {
@@ -2610,11 +2624,12 @@ test('startup failure enters error stage and retry-startup recovers to ready', a
     http: fakeHttp,
     net: fakeNet,
     childProcess: {
-      spawn: () => {
+      spawn: (_cmd, _args, options) => {
         spawnCalls += 1;
         if (spawnCalls === 1) {
           throw new Error('simulated backend launch failure');
         }
+        retrySpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
         const proc = new EventEmitter();
         proc.pid = 7777;
         proc.exitCode = null;
@@ -2825,18 +2840,8 @@ test('macOS startup blocks backend launch on DB migration failure and recovers o
     },
   };
 
-  const fakeHttp = {
-    get: (_url, onResponse) => {
-      const request = new EventEmitter();
-      const response = new EventEmitter();
-      request.setTimeout = () => undefined;
-      request.destroy = () => undefined;
-      response.statusCode = 200;
-      response.resume = () => undefined;
-      process.nextTick(() => onResponse(response));
-      return request;
-    },
-  };
+  let macSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => macSpawnedToken);
 
   const mainModule = loadMainModule(t, {
     platform: 'darwin',
@@ -2845,8 +2850,9 @@ test('macOS startup blocks backend launch on DB migration failure and recovers o
     net: fakeNet,
     childProcess: {
       execFileSync: require('child_process').execFileSync,
-      spawn: () => {
+      spawn: (_cmd, _args, options) => {
         spawnCalls += 1;
+        macSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
         const proc = new EventEmitter();
         proc.pid = 9191;
         proc.exitCode = null;
@@ -3196,18 +3202,8 @@ test('Windows live-publication WAL lock rolls back previous live family and bloc
       return server;
     },
   };
-  const fakeHttp = {
-    get: (_url, onResponse) => {
-      const request = new EventEmitter();
-      const response = new EventEmitter();
-      request.setTimeout = () => undefined;
-      request.destroy = () => undefined;
-      response.statusCode = 200;
-      response.resume = () => undefined;
-      process.nextTick(() => onResponse(response));
-      return request;
-    },
-  };
+  let winWalSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => winWalSpawnedToken);
 
   const mainModule = loadMainModule(t, {
     platform: 'win32',
@@ -3216,8 +3212,9 @@ test('Windows live-publication WAL lock rolls back previous live family and bloc
     net: fakeNet,
     childProcess: {
       execFileSync: require('child_process').execFileSync,
-      spawn: () => {
+      spawn: (_cmd, _args, options) => {
         spawnCalls += 1;
+        winWalSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
         const proc = new EventEmitter();
         proc.pid = 6161;
         proc.exitCode = null;
@@ -3645,4 +3642,1086 @@ test('macOS desktop migration resolves persisted installer pending-migration mar
     ['000001', 'pending-wal-row'],
     ['600519', 'pending-migrated-row'],
   ]);
+});
+
+test('desktop session token is generated per launch, overrides sourceEnv, and sets HttpOnly strict cookie before loadURL', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-session-cookie-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const callOrder = [];
+  const spawnEnvs = [];
+  const setCookies = [];
+  let portCounter = 8120;
+  let readyCallback = null;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = createVerifiedHealthHttpMock(
+    () => spawnEnvs[spawnEnvs.length - 1]?.DSA_DESKTOP_SESSION_TOKEN || ''
+  );
+
+  function FakeWindow() {
+    const winCookies = [];
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      destroy: () => undefined,
+      setContentSize: () => undefined,
+      webContents: {
+        id: 1,
+        on: () => undefined,
+        getURL: () => `http://127.0.0.1:${portCounter}/?desktop_version=3.36.0`,
+        send: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        executeJavaScript: async () => ({ contentType: 'text/html', width: 1080, height: 1200 }),
+        capturePage: async () => ({
+          isEmpty: () => false,
+          toPNG: () => Buffer.from('share-png'),
+        }),
+        session: {
+          cookies: {
+            set: async (details) => {
+              winCookies.push(details);
+              setCookies.push(details);
+              callOrder.push(`cookie:${details.url}:${details.name}`);
+            },
+          },
+        },
+      },
+      loadFile: async (filePath) => {
+        callOrder.push(`loadFile:${path.basename(filePath)}`);
+      },
+      loadURL: async (url) => {
+        callOrder.push(`loadURL:${url}`);
+      },
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  let failFirstSpawn = true;
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    childProcess: {
+      spawn: (_cmd, _args, options) => {
+        if (failFirstSpawn) {
+          failFirstSpawn = false;
+          throw new Error('initial spawn error');
+        }
+        spawnEnvs.push(options.env);
+        const proc = new EventEmitter();
+        proc.pid = 9090;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  const initialToken = mainModule.__getDesktopSessionTokenForTest();
+  assert.match(initialToken, /^[0-9a-f]{64}$/);
+
+  const builtEnv = mainModule.buildBackendEnvironment({
+    envFile: path.join(userDataDir, '.env'),
+    dbPath: path.join(userDataDir, 'data', 'stock_analysis.db'),
+    logDir: path.join(userDataDir, 'logs'),
+    port: 8000,
+    sourceEnv: {
+      DSA_DESKTOP_SESSION_TOKEN: 'attacker-preseeded-token',
+    },
+  });
+  assert.equal(builtEnv.DSA_DESKTOP_SESSION_TOKEN, initialToken);
+
+  await readyCallback();
+  assert.equal(setCookies.length, 0);
+
+  // Recovery retry must rotate a fresh token, verify health proof, and set HttpOnly
+  // sameSite=strict cookie BEFORE mainWindow.loadURL.
+  const retryState = await mainModule.__getIpcMainHandler('desktop:retry-startup')();
+  assert.equal(retryState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(spawnEnvs.length, 1);
+  const launchedSessionToken = spawnEnvs[0].DSA_DESKTOP_SESSION_TOKEN;
+  assert.match(launchedSessionToken, /^[0-9a-f]{64}$/);
+  assert.notEqual(launchedSessionToken, initialToken);
+  assert.equal(setCookies.length, 1);
+  assert.deepEqual(setCookies[0], {
+    url: 'http://127.0.0.1:8000/',
+    name: 'dsa_desktop_session',
+    value: launchedSessionToken,
+    path: '/',
+    secure: false,
+    httpOnly: true,
+    sameSite: 'strict',
+  });
+  const mainCookieIdx = callOrder.indexOf('cookie:http://127.0.0.1:8000/:dsa_desktop_session');
+  const mainLoadIdx = callOrder.findIndex((entry) => entry.startsWith('loadURL:http://127.0.0.1:8000/'));
+  assert.equal(mainCookieIdx >= 0 && mainLoadIdx > mainCookieIdx, true);
+
+  // Share image renderWindow must also receive the active launch session cookie before renderWindow.loadURL.
+  portCounter = 8000;
+  await mainModule.renderDesktopShareImage(42, {
+    BrowserWindowClass: FakeWindow,
+    backendOrigin: 'http://127.0.0.1:8000',
+  });
+  assert.equal(setCookies.length, 2);
+  assert.equal(setCookies[1].value, launchedSessionToken);
+  assert.equal(setCookies[1].httpOnly, true);
+  assert.equal(setCookies[1].sameSite, 'strict');
+  const shareCookieIdx = callOrder.lastIndexOf('cookie:http://127.0.0.1:8000/:dsa_desktop_session');
+  const shareLoadIdx = callOrder.indexOf('loadURL:http://127.0.0.1:8000/api/v1/history/42/share-image-html');
+  assert.equal(shareCookieIdx > mainLoadIdx && shareLoadIdx > shareCookieIdx, true);
+});
+
+test('setWindowOpenHandler and will-navigate enforce http/https allowlist and trusted origin guard', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-nav-guard-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const openedExternalUrls = [];
+  const webContentsListeners = new Map();
+  let windowOpenHandler = null;
+  let readyCallback = null;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  let navSpawnedToken = '';
+  const fakeHttp = createVerifiedHealthHttpMock(() => navSpawnedToken);
+
+  function FakeWindow() {
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      webContents: {
+        id: 1,
+        on: (event, listener) => {
+          webContentsListeners.set(event, listener);
+        },
+        getURL: () => 'http://127.0.0.1:8000/',
+        send: () => undefined,
+        setWindowOpenHandler: (handler) => {
+          windowOpenHandler = handler;
+        },
+      },
+      loadFile: async () => undefined,
+      loadURL: async () => undefined,
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    shell: {
+      openExternal: async (url) => {
+        openedExternalUrls.push(url);
+        return true;
+      },
+    },
+    childProcess: {
+      spawn: (_cmd, _args, options) => {
+        navSpawnedToken = options?.env?.DSA_DESKTOP_SESSION_TOKEN || '';
+        const proc = new EventEmitter();
+        proc.pid = 5050;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  await readyCallback();
+  assert.equal(typeof windowOpenHandler, 'function');
+  const willNavigate = webContentsListeners.get('will-navigate');
+  assert.equal(typeof willNavigate, 'function');
+
+  // 1) setWindowOpenHandler blocks dangerous schemes and allows only http/https.
+  for (const unsafeUrl of [
+    'file:///C:/Windows/System32/calc.exe',
+    'smb://attacker.example/share/payload',
+    'ms-msdt:/id PCWDiagnostic /skip force',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'mailto:victim@example.com',
+    'not a valid url',
+  ]) {
+    const res = windowOpenHandler({ url: unsafeUrl });
+    assert.deepEqual(res, { action: 'deny' });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(openedExternalUrls, []);
+
+  assert.deepEqual(windowOpenHandler({ url: 'https://github.com/ZhuLinsen/daily_stock_analysis' }), {
+    action: 'deny',
+  });
+  assert.deepEqual(windowOpenHandler({ url: 'http://finance.sina.com.cn/realstock' }), {
+    action: 'deny',
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(openedExternalUrls, [
+    'https://github.com/ZhuLinsen/daily_stock_analysis',
+    'http://finance.sina.com.cn/realstock',
+  ]);
+
+  // 2) will-navigate allows trusted backend origin and loading.html, prevents & routes external http/https,
+  //    and blocks dangerous non-http protocols without calling openExternal.
+  openedExternalUrls.length = 0;
+  const triggerNavigate = (url) => {
+    let prevented = false;
+    willNavigate(
+      {
+        preventDefault: () => {
+          prevented = true;
+        },
+      },
+      url
+    );
+    return prevented;
+  };
+
+  assert.equal(triggerNavigate('http://127.0.0.1:8000/settings?tab=llm'), false);
+  const loadingFileUrl = require('node:url')
+    .pathToFileURL(path.resolve(__dirname, '..', 'renderer', 'loading.html'))
+    .toString();
+  assert.equal(triggerNavigate(`${loadingFileUrl}?error=timeout`), false);
+
+  // Untrusted local port, external https site, arbitrary local file, and custom schemes must preventDefault.
+  assert.equal(triggerNavigate('https://example.com/phishing'), true);
+  assert.equal(triggerNavigate('http://127.0.0.1:9999/untrusted-port'), true);
+  assert.equal(triggerNavigate('file:///C:/Windows/win.ini'), true);
+  assert.equal(triggerNavigate('ms-msdt:/id PCWDiagnostic'), true);
+  assert.equal(triggerNavigate('javascript:alert(document.domain)'), true);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(openedExternalUrls, [
+    'https://example.com/phishing',
+    'http://127.0.0.1:9999/untrusted-port',
+  ]);
+});
+
+test('before-quit prevents default once, awaits stopBackend with re-entrancy guard, and quits cleanly', async (t) => {
+  const appListeners = new Map();
+  let quitCalls = 0;
+  let releaseBackendExit = null;
+  let killCalls = 0;
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    app: {
+      on: (event, handler) => {
+        appListeners.set(event, handler);
+      },
+      quit: () => {
+        quitCalls += 1;
+        const beforeQuit = appListeners.get('before-quit');
+        if (beforeQuit) {
+          let reentrantPrevented = false;
+          beforeQuit({
+            preventDefault: () => {
+              reentrantPrevented = true;
+            },
+          });
+          assert.equal(reentrantPrevented, false);
+        }
+      },
+    },
+  });
+
+  const beforeQuit = appListeners.get('before-quit');
+  assert.equal(typeof beforeQuit, 'function');
+
+  // 1) When no backend is running, before-quit must NOT preventDefault (keeps quitAndInstall working).
+  let idlePrevented = false;
+  beforeQuit({
+    preventDefault: () => {
+      idlePrevented = true;
+    },
+  });
+  assert.equal(idlePrevented, false);
+  assert.equal(quitCalls, 0);
+
+  // 2) When backend is running, before-quit prevents default once, ignores duplicate concurrent triggers,
+  //    waits for backend exit, and calls app.quit() cleanly.
+  const fakeBackend = new EventEmitter();
+  fakeBackend.pid = 7171;
+  fakeBackend.exitCode = null;
+  fakeBackend.signalCode = null;
+  fakeBackend.kill = () => {
+    killCalls += 1;
+  };
+  const exitGate = new Promise((resolve) => {
+    releaseBackendExit = () => {
+      fakeBackend.exitCode = 0;
+      fakeBackend.emit('exit', 0, null);
+      resolve();
+    };
+  });
+  mainModule.__setBackendProcessForTest(fakeBackend);
+  t.after(() => mainModule.__setBackendProcessForTest(null));
+
+  let firstPrevented = false;
+  beforeQuit({
+    preventDefault: () => {
+      firstPrevented = true;
+    },
+  });
+  assert.equal(firstPrevented, true);
+  assert.equal(killCalls, 1);
+  assert.equal(quitCalls, 0);
+
+  // Duplicate before-quit while stopBackend is still awaiting must still preventDefault without double-stopping.
+  let duplicatePrevented = false;
+  beforeQuit({
+    preventDefault: () => {
+      duplicatePrevented = true;
+    },
+  });
+  assert.equal(duplicatePrevented, true);
+  assert.equal(killCalls, 1);
+  assert.equal(quitCalls, 0);
+
+  releaseBackendExit();
+  await exitGate;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(quitCalls, 1);
+  assert.equal(mainModule.__getBackendProcessForTest(), null);
+});
+
+test('handleAppBeforeQuit still finishes and calls app.quit after bounded timeout when backend hangs', async (t) => {
+  let quitCalls = 0;
+  const mainModule = loadMainModule(t, {
+    platform: 'linux',
+    app: {
+      quit: () => {
+        quitCalls += 1;
+      },
+    },
+  });
+
+  const hungBackend = new EventEmitter();
+  hungBackend.pid = 8282;
+  hungBackend.exitCode = null;
+  hungBackend.signalCode = null;
+  hungBackend.kill = () => undefined;
+  mainModule.__setBackendProcessForTest(hungBackend);
+  t.after(() => mainModule.__setBackendProcessForTest(null));
+
+  let prevented = false;
+  await mainModule.handleAppBeforeQuit(
+    {
+      preventDefault: () => {
+        prevented = true;
+      },
+    },
+    { timeoutMs: 25, sigkillAfterMs: 10 }
+  );
+
+  assert.equal(prevented, true);
+  assert.equal(quitCalls, 1);
+});
+
+test('startup rejects unverified HTTP 200 rogue server without setting cookie and rotates token on retry', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-health-identity-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedTokens = [];
+  const spawnedProcs = [];
+  const setCookies = [];
+  const loadedUrls = [];
+  let probeAttempt = 0;
+  let rogueMode = true;
+  let readyCallback = null;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: (_url, optionsOrCallback, maybeCallback) => {
+      const hasOptions = typeof optionsOrCallback === 'object' && optionsOrCallback !== null;
+      const options = hasOptions ? optionsOrCallback : {};
+      const onResponse = hasOptions ? maybeCallback : optionsOrCallback;
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.setTimeout = () => undefined;
+      req.destroy = () => {
+        req.destroyed = true;
+      };
+      probeAttempt += 1;
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = () => undefined;
+        const challenge = options.headers?.['X-DSA-Desktop-Challenge'] || '';
+        if (rogueMode) {
+          // Probe 1: rogue server returns 200 with no proof header.
+          // Probe 2: rogue server returns 200 with forged/wrong proof, then real backend exits on port bind failure.
+          res.headers = probeAttempt === 1
+            ? {}
+            : { 'x-dsa-desktop-health-proof': '0'.repeat(64) };
+          if (probeAttempt >= 2 && spawnedProcs[0] && spawnedProcs[0].exitCode === null) {
+            setTimeout(() => {
+              spawnedProcs[0].exitCode = 1;
+              spawnedProcs[0].emit('exit', 1, null);
+            }, 10);
+          }
+        } else {
+          const currentToken = spawnedTokens[spawnedTokens.length - 1];
+          res.headers = {
+            'x-dsa-desktop-health-proof': computeTestHealthProof(currentToken, challenge),
+          };
+        }
+        onResponse(res);
+      });
+      return req;
+    },
+  };
+
+  function FakeWindow() {
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      webContents: {
+        id: 1,
+        on: () => undefined,
+        getURL: () => 'file:///loading.html',
+        send: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        session: {
+          cookies: {
+            set: async (details) => {
+              setCookies.push(details);
+            },
+          },
+        },
+      },
+      loadFile: async () => undefined,
+      loadURL: async (url) => {
+        loadedUrls.push(url);
+      },
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    childProcess: {
+      spawn: (_cmd, _args, options) => {
+        spawnedTokens.push(options.env.DSA_DESKTOP_SESSION_TOKEN);
+        const proc = new EventEmitter();
+        proc.pid = 7000 + spawnedProcs.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        spawnedProcs.push(proc);
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  // Initial launch hits rogue 200 server -> must NOT set cookie or call loadURL, and must enter ERROR.
+  await readyCallback();
+  const failedState = mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(failedState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.equal(spawnedTokens.length, 1);
+  assert.equal(setCookies.length, 0);
+  assert.equal(loadedUrls.length, 0);
+
+  // Retry launches real backend with a freshly rotated token -> must verify HMAC proof, set new cookie, and loadURL.
+  rogueMode = false;
+  const recoveredState = await mainModule.__getIpcMainHandler('desktop:retry-startup')();
+  assert.equal(recoveredState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(spawnedTokens.length, 2);
+  assert.notEqual(spawnedTokens[1], spawnedTokens[0]);
+  assert.equal(setCookies.length, 1);
+  assert.equal(setCookies[0].value, spawnedTokens[1]);
+  assert.equal(loadedUrls.length, 1);
+});
+
+test('will-redirect guard and same-host cross-port cookie isolation protect desktop session token', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-redirect-cookie-guard-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const openedExternalUrls = [];
+  const mainListeners = new Map();
+  const shareListeners = new Map();
+  let beforeSendHeadersHandler = null;
+  let spawnedToken = '';
+  let readyCallback = null;
+  let windowCount = 0;
+
+  const fakeNet = {
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (typeof cb === 'function') cb();
+      };
+      return server;
+    },
+  };
+
+  const fakeHttp = createVerifiedHealthHttpMock(() => spawnedToken);
+  const sharedSession = {
+    cookies: {
+      set: async () => undefined,
+    },
+    webRequest: {
+      onBeforeSendHeaders: (listener) => {
+        beforeSendHeadersHandler = listener;
+      },
+    },
+  };
+
+  function FakeWindow() {
+    windowCount += 1;
+    const isMain = windowCount === 1;
+    const listenerMap = isMain ? mainListeners : shareListeners;
+    return {
+      isDestroyed: () => false,
+      setBackgroundColor: () => undefined,
+      once: () => undefined,
+      destroy: () => undefined,
+      setContentSize: () => undefined,
+      webContents: {
+        id: windowCount,
+        on: (event, listener) => {
+          listenerMap.set(event, listener);
+        },
+        getURL: () => 'http://127.0.0.1:8000/',
+        send: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        executeJavaScript: async () => ({ contentType: 'text/html', width: 1080, height: 1200 }),
+        capturePage: async () => ({
+          isEmpty: () => false,
+          toPNG: () => Buffer.from('share-png'),
+        }),
+        session: sharedSession,
+      },
+      loadFile: async () => undefined,
+      loadURL: async () => undefined,
+    };
+  }
+  FakeWindow.getAllWindows = () => [];
+
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    browserWindow: FakeWindow,
+    http: fakeHttp,
+    net: fakeNet,
+    shell: {
+      openExternal: async (url) => {
+        openedExternalUrls.push(url);
+        return true;
+      },
+    },
+    childProcess: {
+      spawn: (_cmd, _args, options) => {
+        spawnedToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+        const proc = new EventEmitter();
+        proc.pid = 6060;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  await readyCallback();
+  assert.equal(typeof mainListeners.get('will-redirect'), 'function');
+  assert.equal(typeof beforeSendHeadersHandler, 'function');
+
+  // 1. mainWindow will-redirect allows trusted backend origin and blocks cross-port / external / file redirects.
+  const triggerMainRedirect = (url) => {
+    let prevented = false;
+    mainListeners.get('will-redirect')({ preventDefault: () => { prevented = true; } }, url);
+    return prevented;
+  };
+  assert.equal(triggerMainRedirect('http://127.0.0.1:8000/reports'), false);
+  assert.equal(triggerMainRedirect('http://127.0.0.1:9999/steal'), true);
+  assert.equal(triggerMainRedirect('https://evil.example/phish'), true);
+  assert.equal(triggerMainRedirect('file:///etc/passwd'), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(openedExternalUrls, [
+    'http://127.0.0.1:9999/steal',
+    'https://evil.example/phish',
+  ]);
+
+  // 2. renderWindow (share image) also guards will-redirect strictly to targetUrl.
+  await mainModule.renderDesktopShareImage(99, {
+    BrowserWindowClass: FakeWindow,
+    backendOrigin: 'http://127.0.0.1:8000',
+  });
+  const shareWillRedirect = shareListeners.get('will-redirect');
+  assert.equal(typeof shareWillRedirect, 'function');
+  let sharePrevented = false;
+  shareWillRedirect(
+    { preventDefault: () => { sharePrevented = true; } },
+    'http://127.0.0.1:9999/redirected'
+  );
+  assert.equal(sharePrevented, true);
+
+  // 3. Same-host cross-port cookie isolation strips dsa_desktop_session on other ports
+  //    while preserving it on the verified backend origin and keeping unrelated cookies intact.
+  const runBeforeSendHeaders = (url, cookieHeader) => {
+    let result = null;
+    beforeSendHeadersHandler(
+      { url, requestHeaders: { Cookie: cookieHeader } },
+      (out) => {
+        result = out.requestHeaders;
+      }
+    );
+    return result;
+  };
+
+  const trustedHeaders = runBeforeSendHeaders(
+    'http://127.0.0.1:8000/api/v1/system/config/export',
+    `dsa_desktop_session=${spawnedToken}; other_cookie=keep`
+  );
+  assert.equal(trustedHeaders.Cookie, `dsa_desktop_session=${spawnedToken}; other_cookie=keep`);
+
+  const crossPortHeaders = runBeforeSendHeaders(
+    'http://127.0.0.1:9999/collect',
+    `dsa_desktop_session=${spawnedToken}; other_cookie=keep`
+  );
+  assert.equal(crossPortHeaders.Cookie, 'other_cookie=keep');
+
+  const crossPortOnlyDesktopCookie = runBeforeSendHeaders(
+    'http://127.0.0.1:9999/collect',
+    `dsa_desktop_session=${spawnedToken}`
+  );
+  assert.equal('Cookie' in crossPortOnlyDesktopCookie, false);
+});
+
+test('desktop portfolio preferences persist in appDir across port changes with strict sanitization and CAS', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-portfolio-prefs-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+
+  // Empty dir returns clean null defaults.
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+
+  // Valid fingerprint (with ledgerScope) + costMethod persist atomically.
+  const fingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: 'db-scope-a',
+  };
+  const writeResult = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: fingerprint, costMethod: 'avg' },
+    { appDir: tempRoot }
+  );
+  assert.equal(writeResult.ok, true);
+  assert.equal(writeResult.skipped, false);
+  assert.equal(writeResult.clearedStale, false);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: fingerprint,
+    costMethod: 'avg',
+  });
+
+  // Fingerprint missing ledgerScope is rejected to null.
+  const unscopedFingerprint = { ...fingerprint };
+  delete unscopedFingerprint.ledgerScope;
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: unscopedFingerprint },
+    { appDir: tempRoot }
+  );
+  assert.equal(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }).selectedAccount, null);
+
+  // Restore valid fingerprint before testing CAS.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: fingerprint, costMethod: 'avg' },
+    { appDir: tempRoot }
+  );
+
+  // CAS write skips when expectedSelectedAccount does not match current persisted value.
+  const casSkipped = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all', expectedSelectedAccount: { ...fingerprint, accountId: 99 } },
+    { appDir: tempRoot }
+  );
+  assert.equal(casSkipped.ok, true);
+  assert.equal(casSkipped.skipped, true);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }).selectedAccount, fingerprint);
+
+  // Bare numeric accountId without fingerprint is rejected to null; invalid costMethod rejected.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 2, costMethod: 'invalid' },
+    { appDir: tempRoot }
+  );
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+
+  // Corrupted JSON degrades cleanly to null defaults.
+  fs.writeFileSync(path.join(tempRoot, 'portfolio-preferences.json'), '{not-valid-json', 'utf-8');
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: null,
+    costMethod: null,
+  });
+});
+
+test('desktop portfolio preference write failure prevents stale disk file from reviving in session (OR-COR-3b8afb01)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-portfolio-prefs-fail-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+  const fingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: 'db-scope-a',
+  };
+
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: fingerprint, costMethod: 'avg' },
+      { appDir: tempRoot }
+    ).ok,
+    true
+  );
+
+  // Case 1: renameSync AND unlinkSync fail (read-only dir) — stale disk file remains,
+  // yet same-session reads return the user's newer 'all' + 'fifo' with writeFailed=true.
+  const readOnlyFs = {
+    existsSync: (...args) => fs.existsSync(...args),
+    readFileSync: (...args) => fs.readFileSync(...args),
+    writeFileSync: (...args) => fs.writeFileSync(...args),
+    renameSync: () => { throw new Error('EACCES: permission denied'); },
+    unlinkSync: (targetPath) => {
+      if (String(targetPath).endsWith('.tmp')) {
+        return fs.unlinkSync(targetPath);
+      }
+      throw new Error('EACCES: unlink denied');
+    },
+  };
+
+  const failAccount = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all' },
+    { appDir: tempRoot, fsImpl: readOnlyFs }
+  );
+  assert.equal(failAccount.ok, false);
+  assert.equal(failAccount.clearedStale, false);
+
+  const failCost = mainModule.writeDesktopPortfolioPreferences(
+    { costMethod: 'fifo' },
+    { appDir: tempRoot, fsImpl: readOnlyFs }
+  );
+  assert.equal(failCost.ok, false);
+  assert.equal(failCost.clearedStale, false);
+
+  // Same-session read returns updated preferences instead of stale #2 + avg on disk.
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: 'all',
+    costMethod: 'fifo',
+    writeFailed: true,
+    clearedStale: false,
+  });
+
+  // Subsequent successful write flushes to disk and clears the session override.
+  const recovered = mainModule.writeDesktopPortfolioPreferences(
+    { costMethod: 'fifo' },
+    { appDir: tempRoot }
+  );
+  assert.equal(recovered.ok, true);
+  assert.deepEqual(mainModule.readDesktopPortfolioPreferences({ appDir: tempRoot }), {
+    selectedAccount: 'all',
+    costMethod: 'fifo',
+  });
+
+  // Case 2: renameSync fails while unlinkSync succeeds -> stale disk file is evicted.
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: fingerprint, costMethod: 'avg' },
+      { appDir: tempRoot }
+    ).ok,
+    true
+  );
+  const evictableFs = {
+    existsSync: (...args) => fs.existsSync(...args),
+    readFileSync: (...args) => fs.readFileSync(...args),
+    writeFileSync: (...args) => fs.writeFileSync(...args),
+    renameSync: () => { throw new Error('ENOSPC: no space left'); },
+    unlinkSync: (...args) => fs.unlinkSync(...args),
+  };
+  const evictedWrite = mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: 'all' },
+    { appDir: tempRoot, fsImpl: evictableFs }
+  );
+  assert.equal(evictedWrite.ok, false);
+  assert.equal(evictedWrite.clearedStale, true);
+  assert.equal(fs.existsSync(path.join(tempRoot, 'portfolio-preferences.json')), false);
+});
+
+test('Windows NSIS auto-upgrade backs up and restores portfolio-preferences.json alongside SQLite ledger across inode replacement (OR-COM-61bf8754)', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-win-portfolio-upgrade-'));
+  const appDir = path.join(tempRoot, 'app');
+  const userDataDir = path.join(tempRoot, 'userData');
+  const appDbPath = path.join(appDir, 'data', 'stock_analysis.db');
+  const prefsPath = path.join(appDir, 'portfolio-preferences.json');
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.dirname(appDbPath), { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'), '');
+
+  // Seed a real SQLite ledger with database_instance_meta + portfolio_accounts (#2) + WAL trade
+  // matching the backend's path-bound (inode-invariant) ledger_scope contract.
+  const seededScope = runPythonSqliteHelper(`
+import hashlib, json, os, sqlite3, sys
+
+db_path = sys.argv[1]
+real_path = os.path.normcase(os.path.realpath(db_path))
+target_hash = hashlib.sha256(f"sqlite-file:{real_path}".encode("utf-8")).hexdigest()
+instance_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+conn = sqlite3.connect(db_path)
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("""
+CREATE TABLE database_instance_meta (
+  meta_key VARCHAR(64) PRIMARY KEY,
+  instance_id VARCHAR(64) NOT NULL,
+  bound_target_hash VARCHAR(64) NOT NULL,
+  ledger_digest VARCHAR(64),
+  previous_scopes_json TEXT
+)
+""")
+conn.execute("""
+CREATE TABLE portfolio_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(64) NOT NULL,
+  broker VARCHAR(64),
+  market VARCHAR(8) NOT NULL,
+  base_currency VARCHAR(8) NOT NULL,
+  is_active BOOLEAN NOT NULL,
+  created_at VARCHAR(64) NOT NULL
+)
+""")
+conn.execute(
+  "INSERT INTO portfolio_accounts (id, name, broker, market, base_currency, is_active, created_at) VALUES (2, 'US Margin', 'IBKR', 'us', 'USD', 1, '2026-03-19T00:00:00Z')"
+)
+ledger_digest = hashlib.sha256(b"seeded-ledger-digest").hexdigest()
+ledger_scope = hashlib.sha256(f"{instance_id}:{target_hash}:{ledger_digest}".encode("utf-8")).hexdigest()
+conn.execute(
+  "INSERT INTO database_instance_meta VALUES ('primary', ?, ?, ?, '[]')",
+  (instance_id, target_hash, ledger_digest),
+)
+conn.commit()
+conn.close()
+print(ledger_scope)
+`, [appDbPath]).trim();
+
+  let currentVersion = '3.36.0';
+  const mainModule = loadMainModule(t, {
+    platform: 'win32',
+    app: {
+      isPackaged: true,
+      getPath: (name) => (name === 'exe' ? path.join(appDir, 'Daily Stock Analysis.exe') : userDataDir),
+      getVersion: () => currentVersion,
+    },
+  });
+
+  const savedFingerprint = {
+    accountId: 2,
+    name: 'US Margin',
+    broker: 'IBKR',
+    market: 'us',
+    baseCurrency: 'USD',
+    createdAt: '2026-03-19T00:00:00Z',
+    ledgerScope: seededScope,
+  };
+  assert.equal(
+    mainModule.writeDesktopPortfolioPreferences(
+      { selectedAccount: savedFingerprint, costMethod: 'avg' },
+      { appDir }
+    ).ok,
+    true
+  );
+
+  // Also verify CAS accepts ancestor scopes when expectedLedgerScopes is provided.
+  const advancedFingerprint = { ...savedFingerprint, ledgerScope: 'post-trade-scope' };
+  const casAdvance = mainModule.writeDesktopPortfolioPreferences(
+    {
+      selectedAccount: advancedFingerprint,
+      expectedSelectedAccount: { ...savedFingerprint, ledgerScope: 'post-trade-scope' },
+      expectedLedgerScopes: [seededScope],
+    },
+    { appDir }
+  );
+  assert.equal(casAdvance.ok, true);
+  assert.equal(casAdvance.skipped, false);
+  // Restore back to seededScope before testing Windows NSIS upgrade backup/restore.
+  mainModule.writeDesktopPortfolioPreferences(
+    { selectedAccount: savedFingerprint, costMethod: 'avg' },
+    { appDir }
+  );
+
+  const inoBeforeUpgrade = fs.statSync(appDbPath).ino;
+  mainModule.backupPackagedRuntimeState();
+
+  // Simulate NSIS installer wiping runtime files during upgrade before new version boots.
+  fs.rmSync(prefsPath, { force: true });
+  currentVersion = '3.37.0';
+
+  const restoreResult = mainModule.restorePackagedRuntimeStateFromBackup();
+  assert.deepEqual(restoreResult.failed, []);
+  assert.ok(restoreResult.restored.includes('portfolio-preferences.json'));
+  assert.ok(restoreResult.restored.includes(path.join('data', 'stock_analysis.db')));
+
+  const inoAfterUpgrade = fs.statSync(appDbPath).ino;
+  assert.notEqual(inoAfterUpgrade, inoBeforeUpgrade);
+
+  // Preference file and DB metadata both survive atomic inode replacement with matching ledgerScope.
+  const restoredPrefs = mainModule.readDesktopPortfolioPreferences({ appDir });
+  assert.deepEqual(restoredPrefs, {
+    selectedAccount: savedFingerprint,
+    costMethod: 'avg',
+  });
+
+  const postUpgradeScope = runPythonSqliteHelper(`
+import hashlib, os, sqlite3, sys
+
+db_path = sys.argv[1]
+real_path = os.path.normcase(os.path.realpath(db_path))
+target_hash = hashlib.sha256(f"sqlite-file:{real_path}".encode("utf-8")).hexdigest()
+conn = sqlite3.connect(db_path)
+row = conn.execute("SELECT instance_id, bound_target_hash, ledger_digest FROM database_instance_meta WHERE meta_key='primary'").fetchone()
+conn.close()
+assert row is not None and row[1] == target_hash, f"bound_target_hash mismatch: {row} vs {target_hash}"
+print(hashlib.sha256(f"{row[0]}:{target_hash}:{row[2]}".encode("utf-8")).hexdigest())
+`, [appDbPath]).trim();
+
+  assert.equal(postUpgradeScope, restoredPrefs.selectedAccount.ledgerScope);
 });

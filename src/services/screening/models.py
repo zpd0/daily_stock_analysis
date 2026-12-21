@@ -206,6 +206,7 @@ class ScreenResult:
     market: str
     strategy_version: str = ""
     strategy_category: str = ""
+    analysis_skills: list[str] = field(default_factory=list)
     effective_factor_weights: dict[str, float] = field(default_factory=dict)
     snapshot_count: int = 0
     after_filter_count: int = 0
@@ -223,6 +224,7 @@ class ScreenResult:
     ranking_mode: str = "factor"
     degradation: list[str] = field(default_factory=list)
     snapshot_source: str = ""
+    snapshot_meta: dict[str, Any] = field(default_factory=dict)
     source_errors: list[str] = field(default_factory=list)
     deep_analysis_requested: bool = False
     post_analyzers: list[str] = field(default_factory=list)
