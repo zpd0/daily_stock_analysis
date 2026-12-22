@@ -27,6 +27,7 @@ STOCK_TIMEOUT_MARGIN_SECONDS = 60
 TOOL_TIMEOUT_SECONDS = 20
 EVIDENCE_TOOLS = ("get_daily_history", "get_capital_flow", "get_chip_distribution", "get_volume_analysis",
                   "get_sector_rankings", "get_market_indices", "get_stock_info")
+CN_ONLY_TOOLS = ("get_capital_flow", "get_chip_distribution", "get_sector_rankings")   # upstream's tools cover A shares only
 QUOTA_LOG = "quota exhausted, skipping review for remaining stocks"
 
 now = time.monotonic            # replaced by tests
@@ -119,6 +120,9 @@ def _review(original, up, state):
     def wrapper(self, code, report_type, *args, **kwargs):
         started = now()
         _observed.set(None)
+        if state.config.backfill_history:
+            logger.info("%s%s history backfill before the primary analysis", LOG, code)
+            _ensure_history(self, code)
         result = original(self, code, report_type, *args, **kwargs)
         try:
             return review_stock(up, self, state, code, report_type, result, started)
@@ -141,8 +145,9 @@ def install(config, upstream=None):
                                               analyzer_cls, "analyze", analyzer_cls.analyze))
     pipeline_cls.analyze_stock = _review(pipeline_cls.analyze_stock, up, state)
     analyzer_cls.analyze = _observe(analyzer_cls.analyze)
-    logger.info("%shook installed (mode=%s perspectives=%d evidence_steps=%d budget=%ds)", LOG, config.mode,
-                config.perspectives, config.evidence_steps, config.budget_seconds)
+    logger.info("%shook installed (mode=%s perspectives=%d evidence_steps=%d budget=%ds devil_on_watch=%s "
+                "backfill_history=%s)", LOG, config.mode, config.perspectives, config.evidence_steps,
+                config.budget_seconds, str(config.devil_on_watch).lower(), str(config.backfill_history).lower())
     return True
 
 
@@ -178,6 +183,18 @@ def _per_stock_timeout(pipeline):
         return 0
 
 
+def _market(up, code):
+    """The stock's market by the project's own rule; None when that rule is not where we expect it."""
+    normalize, resolve = (getattr(up.pipeline, "normalize_stock_code", None),
+                          getattr(up.pipeline, "get_market_for_stock", None))
+    if not callable(normalize) or not callable(resolve):
+        return None
+    try:
+        return resolve(normalize(code))
+    except Exception:
+        return None
+
+
 def _deps(up, pipeline, state):
     """The roles' dependencies, built once per pipeline configuration."""
     config = getattr(pipeline, "config", None)
@@ -185,11 +202,12 @@ def _deps(up, pipeline, state):
         adapter = up.adapter_cls(config)
         full = up.factory.get_tool_registry(config)
 
-        def evidence_registry(full=full):
+        def evidence_registry(market=None, full=full):
+            """The gatherer's tools: the whitelist, without the A-share-only ones for any other market."""
             filtered = up.registry_cls(category_timeout_map=full.category_timeout_map)
             for name in EVIDENCE_TOOLS:
                 tool = full.get(name)
-                if tool is not None:
+                if tool is not None and not (market not in (None, "cn") and name in CN_ONLY_TOOLS):
                     filtered.register(tool)
             return filtered
 
@@ -224,10 +242,15 @@ def _run(state, code, deadline, name, role):
             logger.error("%s%s", LOG, QUOTA_LOG)
         if outcome.status == roles.INVALID and outcome.raw_head:
             logger.info("%s%s role=%s raw reply head: %s", LOG, code, name, outcome.raw_head)
+    _log_outcome(code, name, outcome)
+    return outcome
+
+
+def _log_outcome(code, name, outcome):
+    """The one line per role: its status, what it cost, and why it did not finish."""
     logger.info("%s%s role=%s status=%s calls=%d elapsed=%ds tokens=%d%s", LOG, code, name, outcome.status,
                 outcome.calls, int(outcome.elapsed_s), outcome.tokens,
                 " | {}".format(outcome.detail) if outcome.detail and outcome.status != roles.OK else "")
-    return outcome
 
 
 def _slot(outcome):
@@ -247,6 +270,14 @@ def _write_report(state):
         logger.exception("%sfailed to write the companion report (the reviewed result is kept)", LOG)
 
 
+def _primary(result):
+    """What the primary analysis concluded, as the record shows it."""
+    return {"advice": str(getattr(result, "operation_advice", "") or ""),
+            "trend": str(getattr(result, "trend_prediction", "") or ""),
+            "score": getattr(result, "sentiment_score", None),
+            "confidence": str(getattr(result, "confidence_level", "") or "")}
+
+
 def review_stock(up, pipeline, state, code, report_type, result, started):
     """Run the roles on one stock's final result. Always returns a result; never raises."""
     if result is None or not getattr(result, "success", False) or state.quota_exhausted or _cancelled(up):
@@ -263,6 +294,12 @@ def review_stock(up, pipeline, state, code, report_type, result, started):
     price = getattr(result, "current_price", None)
     price = "未知" if price is None else str(price)
     conclusion = excerpts.conclusion_excerpt(result)
+    primary = _primary(result)
+    plan_check = merge.check_plan(result)
+    # Nothing the devil says can change a primary that is already at watch or below: merge.evaluate returns
+    # before it reads the verdict. By default that call is not made.
+    rank = merge.advice_rank(primary["advice"])
+    skip_devil = not config.devil_on_watch and rank is not None and rank < merge.ADVICE_RANKS["持有"]
 
     outcomes: Dict[str, roles.RoleOutcome] = {}
     evidence_items: List[Dict[str, Any]] = []
@@ -271,14 +308,18 @@ def review_stock(up, pipeline, state, code, report_type, result, started):
         outcome = _run(state, code, deadline, roles.EVIDENCE, lambda timeout: roles.run_evidence(
             deps, code=code, stock_name=stock_name, price=price, conclusion=conclusion,
             inventory=excerpts.known_data_inventory(context, news), steps=config.evidence_steps,
-            timeout=timeout, clock=now))
+            timeout=timeout, clock=now, market=_market(up, code)))
         outcomes[roles.EVIDENCE] = outcome
         if outcome.status == roles.OK:
             evidence_items = outcome.data["evidence"]
-    devil = outcomes[roles.DEVIL] = _run(state, code, deadline, roles.DEVIL, lambda timeout: roles.run_devil(
-        deps, code=code, stock_name=stock_name, conclusion=conclusion,
-        data=excerpts.data_excerpt(context, news, note.get("pack_summary")), evidence=evidence_items,
-        timeout=timeout, clock=now))
+    if skip_devil:
+        devil = outcomes[roles.DEVIL] = roles.skipped(roles.DEVIL, "主分析已在观望及以下")
+        _log_outcome(code, roles.DEVIL, devil)
+    else:
+        devil = outcomes[roles.DEVIL] = _run(state, code, deadline, roles.DEVIL, lambda timeout: roles.run_devil(
+            deps, code=code, stock_name=stock_name, conclusion=conclusion,
+            data=excerpts.data_excerpt(context, news, note.get("pack_summary")), evidence=evidence_items,
+            plan_check=plan_check["flags"], timeout=timeout, clock=now))
     perspectives: List[Tuple[str, Dict[str, Any]]] = []
     for index, (name, lens) in enumerate(roles.PERSPECTIVES[:config.perspectives]):
         material = (excerpts.value_excerpt(context) if index == 0
@@ -290,10 +331,6 @@ def review_stock(up, pipeline, state, code, report_type, result, started):
         if outcome.status == roles.OK:
             perspectives.append((lens, outcome.data))
 
-    primary = {"advice": str(getattr(result, "operation_advice", "") or ""),
-               "trend": str(getattr(result, "trend_prediction", "") or ""),
-               "score": getattr(result, "sentiment_score", None),
-               "confidence": str(getattr(result, "confidence_level", "") or "")}
     decision = merge.evaluate(
         primary["advice"], devil.data if devil.status == roles.OK else None, perspectives, evidence_items,
         old_stop=merge.current_stop(getattr(result, "dashboard", None))[0],
@@ -306,6 +343,7 @@ def review_stock(up, pipeline, state, code, report_type, result, started):
         applied = True
     record = {
         "schema_version": 1, "mode": config.mode, "code": code, "name": stock_name, "primary": primary,
+        "plan_check": plan_check,
         "roles": {name: outcome.as_dict() for name, outcome in outcomes.items()},
         "perspectives": [dict(label=label, **data) for label, data in perspectives],
         "decision": {"action": decision.action, "reason": decision.reason, "corroboration": decision.corroboration,
