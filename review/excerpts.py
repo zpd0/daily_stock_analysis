@@ -8,6 +8,8 @@ import re
 
 NEWS_LIMIT = 1500
 PACK_LIMIT = 600
+FUNDAMENTAL_LIMIT = 3000   # 800 cut the fundamentals inside revenue_yoy in run 38 (2026-12-22)
+LONG_ENOUGH_BARS = 130     # MA60 and a 60-day change or drawdown all fit inside this many bars
 MISSING = "缺失"
 _ITEM = re.compile(r"^\s*\d+\.\s", re.M)
 
@@ -84,7 +86,7 @@ def data_excerpt(context, news_context, pack_summary):
         ("量化因子", compact(trend.get("quant_factors"), 1200)),
         ("筹码", compact(context.get("chip"), 300)),
         ("资金流", compact(context.get("capital_flow"), 300)),
-        ("估值与财务", compact(context.get("fundamental_context"), 800)),
+        ("估值与财务", compact(context.get("fundamental_context"), FUNDAMENTAL_LIMIT)),
         ("市场阶段", compact(context.get("market_phase_context"), 300)),
         ("大盘环境", compact(context.get("daily_market_context"), 400)),
         ("新闻情报", truncate(news_context, NEWS_LIMIT) or MISSING),
@@ -129,6 +131,16 @@ def realtime_price(context):
     return _mapping(_mapping(context).get("realtime")).get("price")
 
 
+def _kline_line(quant):
+    """How many bars the primary analysis had, and what cannot be computed from too few of them."""
+    bars = quant.get("bars_analyzed")
+    count = bars if isinstance(bars, int) and not isinstance(bars, bool) and bars > 0 else None
+    if count is None:
+        return "K线：根数未知（MA60、60 日涨跌幅和最大回撤可能算不出来）"
+    note = "" if count >= LONG_ENOUGH_BARS else f"（不足 {LONG_ENOUGH_BARS} 根，MA60、60 日涨跌幅和最大回撤可能算不出来）"
+    return f"K线：{count} 根{note}"
+
+
 def known_data_inventory(context, news_context):
     """What the primary analysis already had, so the evidence gatherer looks elsewhere."""
     context = _mapping(context)
@@ -141,7 +153,7 @@ def known_data_inventory(context, news_context):
 
     return "\n".join([
         f"分析日期：{today.get('date') or context.get('date') or '未知'}",
-        f"K线：约 {quant.get('bars_analyzed') or '未知'} 根（只有约 60 个自然日，MA60、60 日涨跌幅和最大回撤算不出来）",
+        _kline_line(quant),
         f"实时行情：{yes(context.get('realtime'))}",
         f"趋势预判和量化因子：{yes(context.get('trend_analysis'))}",
         f"筹码分布：{yes(context.get('chip'))}",
