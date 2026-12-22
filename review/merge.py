@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-ADVICE_RANKS = {"加仓": 6, "买入": 5, "持有": 4, "观望": 3, "减仓": 2, "卖出": 1}
+ADVICE_RANKS = {"加仓": 6, "买入": 5, "持有": 4, "观望": 3, "减仓": 2, "卖出": 1, "回避": 0}
 SIGNAL_RANKS = {"strong_buy": 6, "buy": 5, "hold": 4, "sell": 2, "strong_sell": 1}
 MIN_CONTRADICTING = 2
 DOWNGRADE, TIGHTEN_STOP, NONE = "downgrade_to_watch", "tighten_stop", "none"
@@ -29,7 +29,14 @@ class Decision:
 
 
 def advice_rank(advice):
-    return ADVICE_RANKS.get(str(advice or "").strip())
+    """The rank of an advice, or None when it is not recognised. An advice that starts with a known one ranks as
+    that one ("持有观察" as 持有, which is how the project shows it): a review that could not rank it could never
+    act on it. The known word has to come first, so "不建议持有" is not taken for 持有."""
+    advice = str(advice or "").strip()
+    for known in sorted(ADVICE_RANKS, key=len, reverse=True):
+        if advice.startswith(known):
+            return ADVICE_RANKS[known]
+    return None
 
 
 def _sub(mapping, key):
