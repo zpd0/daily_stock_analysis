@@ -2,7 +2,8 @@
 and the parsing of what they return. Every upstream piece is injected through `deps`, so this module
 never imports the project.
 
-Statuses: ok, invalid (the reply cannot be used), timeout, quota (the plan's 5-hour cap), error, skipped."""
+Statuses: ok, invalid (the reply cannot be used), truncated (cut off at the output cap before any text), timeout,
+quota (the plan's 5-hour cap), error, skipped."""
 
 import math
 from dataclasses import dataclass, field
@@ -10,8 +11,11 @@ from typing import Any, Dict
 
 from . import prompts
 
-OK, INVALID, TIMEOUT, QUOTA, ERROR, SKIPPED = "ok", "invalid", "timeout", "quota", "error", "skipped"
-MAX_TOKENS = 8192
+OK, INVALID, TRUNCATED, TIMEOUT, QUOTA, ERROR, SKIPPED = (
+    "ok", "invalid", "truncated", "timeout", "quota", "error", "skipped")
+# The output budget of one text call, thinking included. 8,192 was too little for the devil's advocate: in 4 of 5
+# stocks of run 36 (2026-12-22) its reasoning used the whole budget and the reply came back without any text.
+MAX_TOKENS = 16384
 MAX_ITEMS = 8
 EVIDENCE, DEVIL = "evidence", "devil"
 PERSPECTIVES = (("perspective_value", prompts.PERSPECTIVE_LENSES[0]), ("perspective_event", prompts.PERSPECTIVE_LENSES[1]))
@@ -177,7 +181,17 @@ def _call_text(deps, name, system, user, timeout, clock):
         return RoleOutcome(name, classify_error(detail), 1, elapsed, tokens, detail=detail), ""
     text = getattr(response, "content", None)
     text = text if isinstance(text, str) else ""
+    if not text.strip() and _cut_off(response):
+        # Thinking counts towards the output budget: a reasoning model can spend all of it and never reach the text.
+        return RoleOutcome(name, TRUNCATED, 1, elapsed, tokens, detail=(
+            "输出在 {} token 的上限处被截断（finish_reason={}），没有正文".format(MAX_TOKENS, _cut_off(response)))), ""
     return RoleOutcome(name, OK, 1, elapsed, tokens, raw_head=text[:500]), text
+
+
+def _cut_off(response):
+    """The normalized stop reason when the reply ran into the output cap, else None."""
+    reason = str(getattr(response, "finish_reason", None) or "").strip().lower()
+    return reason if reason in ("length", "max_tokens") else None
 
 
 def _finish(outcome, data, text, what):
@@ -185,7 +199,9 @@ def _finish(outcome, data, text, what):
     if outcome.status != OK:
         return outcome
     if data is None:
-        outcome.status, outcome.detail, outcome.raw_head = INVALID, f"输出不是有效的{what}", text[:500]
+        outcome.status = INVALID
+        outcome.detail = "没有返回正文" if not text.strip() else f"输出不是有效的{what}"
+        outcome.raw_head = text[:500]
         return outcome
     outcome.data = data
     return outcome
