@@ -88,10 +88,21 @@ def _stock_section(record):
         for item in evidence.get("evidence") or []] or ["- 没有取到证据"]
     if evidence.get("data_gaps"):
         lines += ["", "**数据缺口**：" + "；".join(evidence["data_gaps"])]
-    devil = _role(record, "devil").get("data") or {}
+    check = record.get("plan_check") or {}
+    if check.get("status") == "skipped":
+        lines += ["", "**点位自检**：读不出点位，未检查"]
+    elif check.get("flags"):
+        lines += ["", "**点位自检**：发现 {} 处".format(len(check["flags"]))] + [f"- {flag}" for flag in check["flags"]]
+    elif check:
+        lines += ["", "**点位自检**：没有发现问题"]
+    devil_role = _role(record, "devil")
+    devil = devil_role.get("data") or {}
     lines += ["", "**反方的问题清单**"]
-    lines += ["- [{}] {} → {}".format(issue.get("severity"), issue.get("claim") or "（未引原话）", issue.get("problem"))
-              for issue in devil.get("issues") or []] or ["- 没有提出问题"]
+    if devil_role.get("status") == "skipped":
+        lines.append("- 未运行（{}）".format(devil_role.get("detail") or ""))
+    else:
+        lines += ["- [{}] {} → {}".format(issue.get("severity"), issue.get("claim") or "（未引原话）", issue.get("problem"))
+                  for issue in devil.get("issues") or []] or ["- 没有提出问题"]
     if devil.get("bear_case"):
         lines += ["", "**反面论证**：" + devil["bear_case"]]
     lines += ["", "**旁证**：" + (decision.get("corroboration") or "无"), ""]
