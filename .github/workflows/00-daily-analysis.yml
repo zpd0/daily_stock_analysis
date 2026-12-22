@@ -87,6 +87,10 @@ jobs:
           LITELLM_MODEL: ${{ vars.LITELLM_MODEL || secrets.LITELLM_MODEL }}
           LITELLM_FALLBACK_MODELS: ${{ vars.LITELLM_FALLBACK_MODELS || secrets.LITELLM_FALLBACK_MODELS }}
           AGENT_LITELLM_MODEL: ${{ vars.AGENT_LITELLM_MODEL || secrets.AGENT_LITELLM_MODEL }}
+          REVIEW_MODE: ${{ vars.REVIEW_MODE }}
+          REVIEW_PERSPECTIVES: ${{ vars.REVIEW_PERSPECTIVES }}
+          REVIEW_EVIDENCE_STEPS: ${{ vars.REVIEW_EVIDENCE_STEPS }}
+          REVIEW_BUDGET_SECONDS: ${{ vars.REVIEW_BUDGET_SECONDS }}
           VISION_MODEL: ${{ vars.VISION_MODEL || secrets.VISION_MODEL }}
           OPENAI_VISION_MODEL: ${{ vars.OPENAI_VISION_MODEL || secrets.OPENAI_VISION_MODEL }}
           VISION_PROVIDER_PRIORITY: ${{ vars.VISION_PROVIDER_PRIORITY || secrets.VISION_PROVIDER_PRIORITY }}
@@ -610,11 +614,11 @@ jobs:
 
           # 执行分析
           if [ "$MODE" = "market-only" ]; then
-            python main.py --market-review $FORCE_RUN_ARG
+            python review/run_with_review.py --market-review $FORCE_RUN_ARG
           elif [ "$MODE" = "stocks-only" ]; then
-            python main.py --no-market-review $FORCE_RUN_ARG
+            python review/run_with_review.py --no-market-review $FORCE_RUN_ARG
           else
-            python main.py $FORCE_RUN_ARG
+            python review/run_with_review.py $FORCE_RUN_ARG
           fi
       
       - name: 上传分析报告
