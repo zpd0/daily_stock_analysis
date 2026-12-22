@@ -22,7 +22,7 @@ logger = logging.getLogger("review")
 LOG = "[Review] "
 MIN_ROLE_SECONDS = 45          # a role that cannot get at least this much time is not started
 CALL_MARGIN_SECONDS = 5        # kept between a call's timeout and the deadline
-ROLE_TIMEOUT_SECONDS = 240
+ROLE_TIMEOUT_SECONDS = 300      # a devil's-advocate reply can be 16k tokens of reasoning; run 36: 8k took 96-134 s
 STOCK_TIMEOUT_MARGIN_SECONDS = 60
 TOOL_TIMEOUT_SECONDS = 20
 EVIDENCE_TOOLS = ("get_daily_history", "get_capital_flow", "get_chip_distribution", "get_volume_analysis",
@@ -222,7 +222,7 @@ def _run(state, code, deadline, name, role):
         if outcome.status == roles.QUOTA and not state.quota_exhausted:
             state.quota_exhausted = True
             logger.error("%s%s", LOG, QUOTA_LOG)
-        if outcome.status == roles.INVALID:
+        if outcome.status == roles.INVALID and outcome.raw_head:
             logger.info("%s%s role=%s raw reply head: %s", LOG, code, name, outcome.raw_head)
     logger.info("%s%s role=%s status=%s calls=%d elapsed=%ds tokens=%d%s", LOG, code, name, outcome.status,
                 outcome.calls, int(outcome.elapsed_s), outcome.tokens,
