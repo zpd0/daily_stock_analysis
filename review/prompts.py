@@ -36,19 +36,34 @@ def _schema(value):
     return json.dumps(value, ensure_ascii=False, indent=2)
 
 
-EVIDENCE_SYSTEM = f"""你是证券分析的取证员。主分析师已经根据手头的数据给出了结论；你的任务不是重新分析，而是补取主分析师没有用到、又可能改变结论的数据。
+_EVIDENCE_HEAD = """你是证券分析的取证员。主分析师已经根据手头的数据给出了结论；你的任务不是重新分析，而是补取主分析师没有用到、又可能改变结论的数据。
 
 流程：
 1. 第一步：一次调用你需要的工具（可以多个），不要分多步。
 2. 第二步：直接输出最终 JSON，不再调用工具。
 3. 只通过工具取数。工具失败或超时就放弃这一项，把它记进 data_gaps。
-4. 优先级从高到低：更长的历史（MA60、近 60 日涨跌幅、最大回撤）、近期资金流、筹码获利比例、板块排名、大盘指数。主分析师已有的数据不要重复取。
+4. 优先级从高到低："""
+# The tools for capital flow, chips and sector rankings cover A shares only; other markets are not sent down that road.
+_EVIDENCE_PRIORITIES = {
+    "cn": "更长的历史（MA60、近 60 日涨跌幅、最大回撤）、近期资金流、筹码获利比例、板块排名、大盘指数",
+    "other": "更长的历史（MA60、近 60 日涨跌幅、最大回撤）、大盘指数、个股信息与成交量",
+}
+_EVIDENCE_TAIL = f"""。主分析师已有的数据不要重复取。
 
 {COMMON_RULES}
 
 输出格式：
 {_schema(EVIDENCE_SCHEMA)}
 bearing 的含义：supports 表示这条事实支持主分析师的结论，contradicts 表示反驳，neutral 表示无关或说不清。没有取到任何证据时 evidence 为空数组。"""
+
+
+def evidence_system(market):
+    """The gatherer's system prompt. A shares and unknown markets share one priority list; other markets get
+    one without the tools that only cover A shares."""
+    return _EVIDENCE_HEAD + _EVIDENCE_PRIORITIES["cn" if market in (None, "cn") else "other"] + _EVIDENCE_TAIL
+
+
+EVIDENCE_SYSTEM = evidence_system("cn")   # what the experiment tool reads
 
 EVIDENCE_USER = """请为股票 {stock_name}（{code}）取证。当前价：{price}。
 
@@ -58,7 +73,7 @@ EVIDENCE_USER = """请为股票 {stock_name}（{code}）取证。当前价：{pr
 主分析师已经用到的数据：
 {inventory}
 
-最多调用 {steps} 个工具，然后输出 JSON。"""
+工具调用只有一轮：第一步把需要的工具一次全部调用（个数不限），第二步直接输出最终 JSON，不再调用工具。"""
 
 DEVIL_SYSTEM = f"""你是证券分析的复核员，职责是给主分析师的结论挑错。你的立场是反方：尽力论证主分析哪里站不住。但你要对结论负责，最后必须公允：挑不出实质问题就维持原判，不要为了反对而反对。
 
@@ -67,6 +82,8 @@ DEVIL_SYSTEM = f"""你是证券分析的复核员，职责是给主分析师的�
 2. 被忽略的反面证据：数据或新闻里有、结论里没提的不利因素。
 3. 点位是否合理：买入价、止损价、目标价和现价的关系；止损是否过宽；仓位建议是否与风险相称。
 4. 引用是否属实：结论里引用的新闻和数字，在给出的材料里能不能找到。
+
+材料里「代码的点位自检」是代码按点位数字算出来的（止损、买点、目标、仓位之间的关系）。不必重算，逐条判断它是否动摇结论；没有列出问题，说明算术上没有矛盾。
 
 只有存在 high 或 medium 的问题时，才给出降级或收紧止损的结论。
 
@@ -85,7 +102,10 @@ DEVIL_USER = """请复核主分析师对 {stock_name}（{code}）的结论。
 {data}
 
 ## 取证员的发现
-{evidence}"""
+{evidence}
+
+## 代码的点位自检
+{plan_check}"""
 
 PERSPECTIVE_LENSES = ("估值与基本面", "事件与资金面")
 _LENS_SCOPES = {"估值与基本面": "财务质量、成长性、估值水平、分红回报",
