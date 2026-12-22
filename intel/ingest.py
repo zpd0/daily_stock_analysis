@@ -53,7 +53,33 @@ def default_repo():
     return IntelligenceRepository()
 
 
-def main(env=None, repo_factory=None, out=print) -> int:
+def default_prune(repo, keep_urls):
+    """Delete the dsa_intel rows whose url is not in `keep_urls`. The database now survives between
+    runs (actions/cache), and the analysis reads only the newest few items per stock, so rows left by
+    earlier bundles would push older announcements out of what it reads."""
+    from sqlalchemy import delete
+    from src.storage import IntelligenceItem
+
+    statement = delete(IntelligenceItem).where(IntelligenceItem.source_type == SOURCE_TYPE)
+    if keep_urls:
+        statement = statement.where(IntelligenceItem.url.not_in(sorted(keep_urls)))
+    with repo.db.get_session() as session:
+        result = session.execute(statement)
+        session.commit()
+        return int(result.rowcount or 0)
+
+
+def prune_previous_bundle(prune, repo, keep_urls, out) -> None:
+    """Called once the bundle is already in the pool (or is not going to be used at all), so a
+    failure here is only reported."""
+    try:
+        out(f"[Intel] pruned={prune(repo, keep_urls)}")
+    except Exception as exc:
+        out(f"[Intel] pruning the previous bundle failed, analysis continues "
+            f"({type(exc).__name__}: {str(exc)[:160]})")
+
+
+def main(env=None, repo_factory=None, out=print, prune=default_prune) -> int:
     env = os.environ if env is None else env
     raw = (env.get("INTEL_BUNDLE") or "").strip()
     if not raw:
@@ -66,13 +92,16 @@ def main(env=None, repo_factory=None, out=print) -> int:
         collected_at = datetime.fromisoformat(bundle["collected_at"])
         age_hours = (utc_now() - collected_at).total_seconds() / 3600
         max_age = float(env.get("INTEL_MAX_AGE_HOURS") or DEFAULT_MAX_AGE_HOURS)
+        repo = (repo_factory or default_repo)()
         if age_hours > max_age:
             out(f"[Intel] bundle stale (age={age_hours:.1f}h), skipped")
+            prune_previous_bundle(prune, repo, set(), out)   # nothing of the previous bundle is read either
             return 0
         rows = [to_row(item, utc_now()) for item in bundle["items"]]
-        written = (repo_factory or default_repo)().upsert_items(rows)
+        written = repo.upsert_items(rows)
         out(f"[Intel] bundle collected_at={bundle['collected_at']} age={age_hours:.1f}h "
             f"items={len(rows)} written={written}")
+        prune_previous_bundle(prune, repo, {row["url"] for row in rows}, out)
     except Exception as exc:   # never fail the analysis because of the news
         out(f"[Intel] ingest failed, analysis continues ({type(exc).__name__}: {str(exc)[:160]})")
     return 0
