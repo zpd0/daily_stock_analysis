@@ -17,6 +17,8 @@ SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 WATCH = "观望"
 WATCH_SIGNAL_TYPE = "🟡持有观望"
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_PRICE_BAND = (0.2, 5.0)       # a number counts as a price only within this band around the current one
+_POSITION = re.compile(r"(\d+(?:\.\d+)?)\s*(?:[-~～至到]\s*(\d+(?:\.\d+)?))?\s*成")
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,55 @@ def current_stop(dashboard):
     text = str(_mapping(_mapping(battle).get("sniper_points")).get("stop_loss") or "")
     match = _NUMBER.search(text)
     return (float(match.group()) if match else None), text
+
+
+def _price(text, price):
+    """The first number in `text` that could be a price of this stock; None when there is none (or no price)."""
+    if price is None:
+        return None
+    for match in _NUMBER.finditer(str(text or "")):
+        value = float(match.group())
+        if _PRICE_BAND[0] * price <= value <= _PRICE_BAND[1] * price:
+            return value
+    return None
+
+
+def _min_position(text):
+    """The smallest position, in 成, that the text suggests; None when it names none ("2-3成" is 2)."""
+    match = _POSITION.search(str(text or ""))
+    return float(match.group(1)) if match else None
+
+
+def check_plan(result):
+    """Whether the battle plan adds up, read from its numbers, for a long entry. Pure code: what it finds is
+    reported and handed to the devil's advocate, it never changes the result. Never raises."""
+    price = getattr(result, "current_price", None)
+    price = price if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0 else None
+    dashboard = _mapping(getattr(result, "dashboard", None))
+    battle = _mapping(dashboard.get("battle_plan"))
+    sniper, strategy = _mapping(battle.get("sniper_points")), _mapping(battle.get("position_strategy"))
+    buy = _price(sniper.get("ideal_buy"), price)
+    target = _price(sniper.get("take_profit"), price)
+    stop = _price(current_stop(dashboard)[1], price)
+    if price is None or (buy is None and stop is None):
+        return {"status": "skipped", "flags": []}
+    flags = []
+    if buy is not None and stop is not None and stop >= buy:
+        flags.append(f"止损价 {stop:g} 不低于理想买入点 {buy:g}")
+    if buy is not None and target is not None and target <= buy:
+        flags.append(f"目标位 {target:g} 不高于理想买入点 {buy:g}")
+    if None not in (buy, stop, target) and stop < buy < target:
+        ratio = (target - buy) / (buy - stop)
+        if ratio < 1:
+            flags.append(f"首个目标位的盈亏比约 {ratio:.1f}，不足 1")
+    if stop is not None and stop >= price:
+        flags.append(f"止损价 {stop:g} 不低于现价 {price:g}")
+    advice = str(getattr(result, "operation_advice", "") or "")
+    position = _min_position(strategy.get("suggested_position"))
+    rank = advice_rank(advice)
+    if rank is not None and rank <= ADVICE_RANKS[WATCH] and position is not None and position >= 1:
+        flags.append(f"操作建议是「{advice}」，仓位建议却是至少 {position:g} 成")
+    return {"status": "flagged" if flags else "ok", "flags": flags}
 
 
 def _mapping(value):
