@@ -9,8 +9,8 @@ VERDICT_LABELS = {"uphold": "维持原判", "downgrade_to_watch": "降为观望"
 BEARING_LABELS = {"supports": "支持", "contradicts": "反驳", "neutral": "无关"}
 ROLE_LABELS = {"evidence": "取证员", "devil": "反方复核员", "perspective_value": "视角·估值与基本面",
                "perspective_event": "视角·事件与资金面"}
-STATUS_LABELS = {"ok": "完成", "invalid": "输出无效", "timeout": "超时", "quota": "额度用完", "error": "出错",
-                 "skipped": "未执行"}
+STATUS_LABELS = {"ok": "完成", "invalid": "输出无效", "truncated": "输出被截断", "timeout": "超时", "quota": "额度用完",
+                 "error": "出错", "skipped": "未执行"}
 ROLE_ORDER = ("evidence", "devil", "perspective_value", "perspective_event")
 NOT_FINISHED = "复核未完成"
 
@@ -100,8 +100,9 @@ def _stock_section(record):
         conclusion += "；改动的字段：" + "、".join(decision["changes"])
     lines.append("**结论**：" + conclusion)
     for item in record.get("perspectives") or []:
+        reasoning = str(item.get("reasoning") or "").strip().rstrip("。")   # the model usually ends it with one
         lines += ["", "**{}**：{}。什么会改变看法：{}".format(
-            item.get("label"), item.get("reasoning"), item.get("what_would_change_view"))]
+            item.get("label"), reasoning, item.get("what_would_change_view"))]
     return lines
 
 
