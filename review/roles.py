@@ -24,6 +24,7 @@ SIGNALS = ("strong_buy", "buy", "hold", "sell", "strong_sell")
 VERDICTS = ("uphold", "downgrade_to_watch", "downgrade_to_reduce", "tighten_stop")
 SEVERITIES = ("high", "medium", "low")
 NO_EVIDENCE = "（取证员没有取到证据）"
+NO_FINDING = "（没有发现问题）"
 
 
 @dataclass
@@ -207,11 +208,12 @@ def _finish(outcome, data, text, what):
     return outcome
 
 
-def run_devil(deps, *, code, stock_name, conclusion, data, evidence, timeout, clock):
+def run_devil(deps, *, code, stock_name, conclusion, data, evidence, plan_check=(), timeout, clock):
     found = "\n".join(f"- [{item['bearing']}] {item['fact']}（来源：{item.get('source_tool') or '未知'}）"
                       for item in evidence) or NO_EVIDENCE
+    checked = "\n".join(f"- {flag}" for flag in plan_check) or NO_FINDING
     user = prompts.DEVIL_USER.format(code=code, stock_name=stock_name or code, conclusion=conclusion,
-                                     data=data, evidence=found)
+                                     data=data, evidence=found, plan_check=checked)
     outcome, text = _call_text(deps, DEVIL, prompts.DEVIL_SYSTEM, user, timeout, clock)
     return _finish(outcome, normalize_devil(_parse(deps, text)), text, "复核结论")
 
@@ -222,13 +224,13 @@ def run_perspective(deps, name, lens, *, code, stock_name, material, timeout, cl
     return _finish(outcome, normalize_perspective(_parse(deps, text)), text, "视角意见")
 
 
-def run_evidence(deps, *, code, stock_name, price, conclusion, inventory, steps, timeout, clock):
+def run_evidence(deps, *, code, stock_name, price, conclusion, inventory, steps, timeout, clock, market=None):
     started = clock()
     user = prompts.EVIDENCE_USER.format(code=code, stock_name=stock_name or code, price=price,
-                                        conclusion=conclusion, inventory=inventory, steps=steps)
+                                        conclusion=conclusion, inventory=inventory)
     try:
-        result = deps["run_agent_loop"](messages=_messages(prompts.EVIDENCE_SYSTEM, user),
-                                        tool_registry=deps["evidence_registry"](),
+        result = deps["run_agent_loop"](messages=_messages(prompts.evidence_system(market), user),
+                                        tool_registry=deps["evidence_registry"](market),
                                         llm_adapter=deps["adapter"], max_steps=steps,
                                         max_wall_clock_seconds=timeout,
                                         tool_call_timeout_seconds=deps["tool_timeout"], emit_stage_events=False)
