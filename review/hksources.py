@@ -367,7 +367,8 @@ def _session(when, market):
         return "unknown"
     minutes = int(match.group(4)) * 60 + int(match.group(5))
     if market == "hk":
-        return "intraday" if 9 * 60 + 30 <= minutes < 16 * 60 + 10 else "close"
+        # Trading ends at 16:00; the closing auction that follows (to 16:10) ends in the closing price.
+        return "intraday" if 9 * 60 + 30 <= minutes < 16 * 60 else "close"
     if minutes >= 16 * 60:
         return "close"
     return "intraday" if 9 * 60 + 30 <= minutes < 16 * 60 else "outside"
