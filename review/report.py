@@ -140,11 +140,12 @@ def _hk_lines(hk):
             where = "，".join(part for part in (source, "截至 {}".format(section["date"]) if section.get("date") else None)
                              if part)
             lines.append("- {}：完成（{}，{:.1f} 秒）".format(HK_NAMES[name], where, section.get("elapsed_s") or 0))
+        elif status == "not_configured":
+            lines.append("- {}：未配置".format(HK_NAMES[name]))
         else:
-            label = "未配置" if status == "not_configured" else "缺失"
             why = HK_STATUS_LABELS.get(status, status)
             detail = "：{}".format(section["detail"]) if section.get("detail") and status != "no_time" else ""
-            lines.append("- {}：{}（{}{}）".format(HK_NAMES[name], label, why, detail))
+            lines.append("- {}：缺失（{}{}）".format(HK_NAMES[name], why, detail))
     if hk.get("flags"):
         lines.append("- 代码标记：" + "；".join(hk["flags"]))
     if hk.get("text"):
