@@ -1,8 +1,8 @@
 """Runtime hooks around the upstream pipeline.
 
 Two wrap points, both resolved lazily so that this package imports without the project:
-  * observe  GeminiAnalyzer.analyze               -> remember what the primary analysis was given
-  * review   StockAnalysisPipeline.analyze_stock  -> run the roles on the final result it returns
+  * observe  GeminiAnalyzer.analyze               -> remember what the primary analysis was given; hand it the HK data
+  * review   StockAnalysisPipeline.analyze_stock  -> fetch the HK data, then run the roles on what it returns
 
 The one rule: whatever happens in here, analyze_stock keeps returning what it would have returned
 without the review layer, at worst with an extra `multi_agent_review` entry in its dashboard."""
@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import excerpts, merge, report, roles
+from . import excerpts, hkdata, merge, report, roles
 from .config import ReviewConfig
 
 logger = logging.getLogger("review")
@@ -32,6 +32,7 @@ QUOTA_LOG = "quota exhausted, skipping review for remaining stocks"
 
 now = time.monotonic            # replaced by tests
 _observed = contextvars.ContextVar("review_observed", default=None)
+_hk = contextvars.ContextVar("review_hk", default=None)   # this stock's HK data, set before the primary analysis runs
 LAST_MISSING: List[str] = []
 _installed: Dict[str, Any] = {}
 
@@ -56,6 +57,7 @@ class ReviewState:
     deps: Optional[Dict[str, Any]] = None
     deps_config: Any = None
     reports_dir: str = "reports"
+    hk_cache: Any = None           # hkdata.HkCache once the first HK stock has been fetched
 
 
 # ------------------------------------------------------------------ the self-check
@@ -105,13 +107,26 @@ def _name_wrapper(wrapper, original):
     return wrapper
 
 
-def _observe(original):
-    """Around GeminiAnalyzer.analyze: remember its arguments, change nothing."""
+def _observe(original, state):
+    """Around GeminiAnalyzer.analyze: remember its arguments; in `inject` mode append the HK data to what the
+    model is given. The roles later get it on a line of their own, so what is remembered here is the news as
+    it was before the appending."""
     def wrapper(self, context, *args, **kwargs):
-        _observed.set({"context": context,
-                       "news_context": kwargs.get("news_context", args[0] if args else None),
-                       "pack_summary": kwargs.get("analysis_context_pack_summary")})
-        return original(self, context, *args, **kwargs)
+        news = kwargs.get("news_context", args[0] if args else None)
+        hk = _hk.get()
+        block = hk.text if hk is not None and state.config.hk_data == "inject" else ""
+        if block:
+            merged = f"{news}\n\n{block}" if news else block
+            if args:
+                args = (merged,) + args[1:]
+            else:
+                kwargs["news_context"] = merged
+        _observed.set({"context": context, "news_context": news,
+                       "pack_summary": kwargs.get("analysis_context_pack_summary"), "hk": hk})
+        result = original(self, context, *args, **kwargs)
+        if block and not news and getattr(result, "search_performed", None) is True:
+            result.search_performed = False   # upstream sets it from bool(news_context); there was no news
+        return result
     return _name_wrapper(wrapper, original)
 
 
@@ -120,12 +135,16 @@ def _review(original, up, state):
     def wrapper(self, code, report_type, *args, **kwargs):
         started = now()
         _observed.set(None)
+        _hk.set(None)
         if state.config.backfill_history:
             logger.info("%s%s history backfill before the primary analysis", LOG, code)
             _ensure_history(self, code)
+        hk = _hk_data(up, self, state, code)
+        if hk is not None:
+            _hk.set(hk)
         result = original(self, code, report_type, *args, **kwargs)
         try:
-            return review_stock(up, self, state, code, report_type, result, started)
+            return review_stock(up, self, state, code, report_type, result, started, hk=hk)
         except Exception:
             logger.exception("%s%s internal error; returning the primary result unchanged", LOG, code)
             return result
@@ -144,10 +163,11 @@ def install(config, upstream=None):
     _installed.update(state=state, originals=(pipeline_cls, "analyze_stock", pipeline_cls.analyze_stock,
                                               analyzer_cls, "analyze", analyzer_cls.analyze))
     pipeline_cls.analyze_stock = _review(pipeline_cls.analyze_stock, up, state)
-    analyzer_cls.analyze = _observe(analyzer_cls.analyze)
+    analyzer_cls.analyze = _observe(analyzer_cls.analyze, state)
     logger.info("%shook installed (mode=%s perspectives=%d evidence_steps=%d budget=%ds devil_on_watch=%s "
-                "backfill_history=%s)", LOG, config.mode, config.perspectives, config.evidence_steps,
-                config.budget_seconds, str(config.devil_on_watch).lower(), str(config.backfill_history).lower())
+                "backfill_history=%s hk_data=%s)", LOG, config.mode, config.perspectives, config.evidence_steps,
+                config.budget_seconds, str(config.devil_on_watch).lower(), str(config.backfill_history).lower(),
+                config.hk_data)
     return True
 
 
@@ -218,6 +238,32 @@ def _deps(up, pipeline, state):
     return state.deps
 
 
+def _hk_data(up, pipeline, state, code):
+    """This stock's HK data, or None when there is nothing to do: the switch is off, the stock is not a HK
+    stock, or the layer failed (which is logged and costs the stock nothing else)."""
+    config = state.config
+    if config.hk_data == "off" or _market(up, code) != "hk":
+        return None
+    try:
+        if state.hk_cache is None:
+            state.hk_cache = hkdata.HkCache()
+        hk = hkdata.collect(code, config, state.hk_cache, clock=now)   # the clock the budgets are kept on
+    except Exception:
+        logger.exception("%s%s hk data failed; the analysis continues without it", LOG, code)
+        return None
+    if not hk.sections:
+        return None
+    slots = []
+    for name in hkdata.ORDER:
+        section = hk.sections.get(name)
+        if section:
+            slots.append("{}={}{}".format(name, section["status"], "({:.1f}s)".format(section["elapsed_s"])
+                                           if section["status"] not in ("not_configured", "no_time") else ""))
+    logger.info("%s%s hk_data mode=%s %s flags=%d elapsed=%.1fs", LOG, code, hk.mode, " ".join(slots),
+                len(hk.flags), hk.elapsed_s)
+    return hk
+
+
 def _ensure_history(pipeline, code):
     ensure = getattr(pipeline, "_ensure_agent_history", None)  # what the agent path does before its tools run
     if not callable(ensure):
@@ -278,11 +324,12 @@ def _primary(result):
             "confidence": str(getattr(result, "confidence_level", "") or "")}
 
 
-def review_stock(up, pipeline, state, code, report_type, result, started):
+def review_stock(up, pipeline, state, code, report_type, result, started, hk=None):
     """Run the roles on one stock's final result. Always returns a result; never raises."""
     if result is None or not getattr(result, "success", False) or state.quota_exhausted or _cancelled(up):
         return result
     config, review_started = state.config, now()
+    hk_block = hk.text if hk is not None and config.hk_data == "inject" else ""   # what the roles may see
     deadline = review_started + config.budget_seconds
     per_stock = _per_stock_timeout(pipeline)
     if per_stock:
@@ -307,7 +354,7 @@ def review_stock(up, pipeline, state, code, report_type, result, started):
         _ensure_history(pipeline, code)
         outcome = _run(state, code, deadline, roles.EVIDENCE, lambda timeout: roles.run_evidence(
             deps, code=code, stock_name=stock_name, price=price, conclusion=conclusion,
-            inventory=excerpts.known_data_inventory(context, news), steps=config.evidence_steps,
+            inventory=excerpts.known_data_inventory(context, news, hk_data=bool(hk_block)), steps=config.evidence_steps,
             timeout=timeout, clock=now, market=_market(up, code)))
         outcomes[roles.EVIDENCE] = outcome
         if outcome.status == roles.OK:
@@ -318,12 +365,12 @@ def review_stock(up, pipeline, state, code, report_type, result, started):
     else:
         devil = outcomes[roles.DEVIL] = _run(state, code, deadline, roles.DEVIL, lambda timeout: roles.run_devil(
             deps, code=code, stock_name=stock_name, conclusion=conclusion,
-            data=excerpts.data_excerpt(context, news, note.get("pack_summary")), evidence=evidence_items,
+            data=excerpts.data_excerpt(context, news, note.get("pack_summary"), hk_block), evidence=evidence_items,
             plan_check=plan_check["flags"], timeout=timeout, clock=now))
     perspectives: List[Tuple[str, Dict[str, Any]]] = []
     for index, (name, lens) in enumerate(roles.PERSPECTIVES[:config.perspectives]):
         material = (excerpts.value_excerpt(context) if index == 0
-                    else excerpts.event_excerpt(context, news, evidence_items))
+                    else excerpts.event_excerpt(context, news, evidence_items, hk_block))
         outcome = _run(state, code, deadline, name, lambda timeout, name=name, lens=lens, material=material:
                        roles.run_perspective(deps, name, lens, code=code, stock_name=stock_name, material=material,
                                              timeout=timeout, clock=now))
@@ -344,6 +391,7 @@ def review_stock(up, pipeline, state, code, report_type, result, started):
     record = {
         "schema_version": 1, "mode": config.mode, "code": code, "name": stock_name, "primary": primary,
         "plan_check": plan_check,
+        "hk_data": hk.as_dict() if hk is not None else None,
         "roles": {name: outcome.as_dict() for name, outcome in outcomes.items()},
         "perspectives": [dict(label=label, **data) for label, data in perspectives],
         "decision": {"action": decision.action, "reason": decision.reason, "corroboration": decision.corroboration,
