@@ -113,7 +113,7 @@ def _read(parser, what):
 
 
 # ------------------------------------------------------------------ short-selling turnover (AAStocks)
-_AS_AT = re.compile(r"Short Selling Data as at\s+(\d{4})/(\d{2})/(\d{2})")
+_AS_AT = re.compile(r"Short Selling Data as at\s+(\d{4})/(\d{2})/(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?")
 # 12/22 100.800 -1.800 -1.754% 761.46K 78.18M 344.61M 0.244% 22.687% 29.326% 27.967%
 # date, price, change, change %, short volume, short turnover, turnover, % of the market's short selling, SSR, 3-day SMA, 5-day SMA
 _ROW = re.compile(r"(\d{2})/(\d{2}) ([\d.]+) ([+-][\d.]+) ([+-][\d.]+)% ([\d.]+[KM]?) ([\d.]+[KM]?) ([\d.]+[KM]?) "
@@ -141,7 +141,10 @@ def parse_short_selling(page):
     if not history:
         return None
     latest = history[0]
-    return {"as_of": f"{year:04d}-{month:02d}-{as_at.group(3)}", "ssr": latest["ssr"], "prev": history[1]["ssr"],
+    clock = f"T{as_at.group(4)}:{as_at.group(5)}" + (f":{as_at.group(6)}" if as_at.group(6) else "") if as_at.group(4) else ""
+    # During the HK session the page already carries today's row, with half a day of turnover in it.
+    return {"as_of": f"{year:04d}-{month:02d}-{as_at.group(3)}", "as_at": f"{year:04d}-{month:02d}-{as_at.group(3)}{clock}" or None,
+            "ssr": latest["ssr"], "prev": history[1]["ssr"],
             "ma3": ma3, "ma5": latest["ma5"], "short_turnover": latest["short_turnover"], "turnover": latest["turnover"],
             "history": history}
 
