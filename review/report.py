@@ -13,6 +13,12 @@ STATUS_LABELS = {"ok": "完成", "invalid": "输出无效", "truncated": "输出
                  "error": "出错", "skipped": "未执行"}
 ROLE_ORDER = ("evidence", "devil", "perspective_value", "perspective_event")
 NOT_FINISHED = "复核未完成"
+HK_MODE_LABELS = {"off": "不取", "log": "仅记录", "inject": "已注入"}
+HK_STATUS_LABELS = {"ok": "完成", "timeout": "超时", "http": "请求失败", "parse": "解析失败", "empty": "没有数据",
+                    "no_time": "时间不够", "not_configured": "未配置", "error": "出错"}
+HK_NAMES = {"short": "卖空成交", "connect": "港股通持股", "sfc": "淡仓申报", "us": "美股对应"}
+HK_SOURCES = {"eastmoney": "东方财富", "hkex": "港交所 CCASS", "tencent": "腾讯", "yahoo": "Yahoo",
+              "short": "AAStocks", "sfc": "香港证监会"}
 
 
 def outcome_label(decision, mode):
@@ -95,6 +101,8 @@ def _stock_section(record):
         lines += ["", "**点位自检**：发现 {} 处".format(len(check["flags"]))] + [f"- {flag}" for flag in check["flags"]]
     elif check:
         lines += ["", "**点位自检**：没有发现问题"]
+    if record.get("hk_data"):
+        lines += [""] + _hk_lines(record["hk_data"])
     devil_role = _role(record, "devil")
     devil = devil_role.get("data") or {}
     lines += ["", "**反方的问题清单**"]
@@ -117,13 +125,42 @@ def _stock_section(record):
     return lines
 
 
+def _hk_lines(hk):
+    """The HK data of one stock: a line per source with how it went, the flags, then the text the models were
+    given (or, in `log` mode, were not)."""
+    lines = ["**港股扩展数据**（{} · 取数 {:.1f} 秒）".format(HK_MODE_LABELS.get(hk.get("mode"), hk.get("mode")),
+                                                         hk.get("elapsed_s") or 0)]
+    for name in ("short", "connect", "sfc", "us"):
+        section = (hk.get("sections") or {}).get(name)
+        if not section:
+            continue
+        status = section.get("status")
+        if status == "ok":
+            source = HK_SOURCES.get(section.get("source")) or HK_SOURCES.get(name) or "—"
+            where = "，".join(part for part in (source, "截至 {}".format(section["date"]) if section.get("date") else None)
+                             if part)
+            lines.append("- {}：完成（{}，{:.1f} 秒）".format(HK_NAMES[name], where, section.get("elapsed_s") or 0))
+        else:
+            label = "未配置" if status == "not_configured" else "缺失"
+            why = HK_STATUS_LABELS.get(status, status)
+            detail = "：{}".format(section["detail"]) if section.get("detail") and status != "no_time" else ""
+            lines.append("- {}：{}（{}{}）".format(HK_NAMES[name], label, why, detail))
+    if hk.get("flags"):
+        lines.append("- 代码标记：" + "；".join(hk["flags"]))
+    if hk.get("text"):
+        lines += ["", "```", hk["text"], "```"]
+        if hk.get("mode") == "log":
+            lines += ["", "（仅记录：这段文字没有给任何模型看）"]
+    return lines
+
+
 def render(date, records, config):
     """The whole report for the stocks reviewed so far."""
     lines = [
         "# 多智能体复核 · {}".format(date), "",
-        "> 模式：{} · 视角 {} 个 · 取证最多 {} 步 · 每只股票预算 {} 秒".format(
+        "> 模式：{} · 视角 {} 个 · 取证最多 {} 步 · 每只股票预算 {} 秒 · 港股扩展数据：{}".format(
             MODE_LABELS.get(config.mode, config.mode), config.perspectives, config.evidence_steps,
-            config.budget_seconds),
+            config.budget_seconds, HK_MODE_LABELS.get(config.hk_data, config.hk_data)),
         "", "## 汇总", "",
         "| 股票 | 主分析 | 反方结论 | 估值与基本面 | 事件与资金面 | 复核结果 |", "|---|---|---|---|---|---|",
     ]
