@@ -161,6 +161,12 @@ def _ok(data):
             if (data.sections.get(name) or {}).get("status") == "ok" and data.sections[name].get("data")}
 
 
+def _intraday(short):
+    """Whether the latest short-selling row is today's, read during the HK session: half a day of turnover."""
+    as_at = short.get("as_at") or ""
+    return bool(as_at) and as_at[:10] == short.get("as_of") and hksources._session(as_at.replace("T", " "), "hk") == "intraday"
+
+
 def _up_down(value, up="增加", down="减少"):
     return up if value >= 0 else down
 
@@ -193,7 +199,8 @@ def render(data: HkData) -> str:
     if "short" in ok:
         d = data.sections["short"]["data"]
         ratios = [row["ssr"] for row in d["history"] if row.get("ssr") is not None]
-        lines.append(f"- 卖空成交（AAStocks，截至 {d['as_of']}）：卖空占比 {_pct(d['ssr'])}%"
+        when = f"{d['as_of']} {d['as_at'][11:16]}（盘中，半日数据）" if _intraday(d) else d["as_of"]
+        lines.append(f"- 卖空成交（AAStocks，截至 {when}）：卖空占比 {_pct(d['ssr'])}%"
                      + (f"，前一交易日 {_pct(d['prev'])}%" if d.get("prev") is not None else "")
                      + (f"，5 日均值 {_pct(d['ma5'])}%" if d.get("ma5") is not None else "")
                      + (f"，近 {len(ratios)} 日区间 {_pct(min(ratios))}%–{_pct(max(ratios))}%" if ratios else "")
@@ -252,7 +259,8 @@ def flags(data: HkData) -> List[str]:
     history = [row for row in (short or {}).get("history") or [] if row.get("ssr") is not None]
     if len(history) >= 10:
         high, low = max(row["ssr"] for row in history), min(row["ssr"] for row in history)
-        days = [(history[0], "当日")] + ([(history[1], "前一交易日")] if len(history) > 1 else [])
+        days = [(history[0], "当日（盘中）" if _intraday(short) else "当日")] + (
+            [(history[1], "前一交易日")] if len(history) > 1 else [])
         for row, day in days:
             if row["ssr"] == high:
                 out.append(f"{day}的卖空占比 {_pct(row['ssr'])}% 是近 {len(history)} 日最高")
