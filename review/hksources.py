@@ -95,11 +95,10 @@ def _number(value):
 
 
 def _amount(value):
-    """"761.46K" and "78.18M" as a number of shares or dollars."""
-    number = _number(str(value).rstrip("KM"))
-    if number is None:
-        return None
-    return number * {"K": 1e3, "M": 1e6}.get(str(value)[-1:], 1)
+    """"761.46K", "78.18M" and "2.82B" as a number of shares or dollars."""
+    text = str(value)
+    number = _number(text[:-1] if text[-1:] in "KMB" else text)
+    return None if number is None else number * {"K": 1e3, "M": 1e6, "B": 1e9}.get(text[-1:], 1)
 
 
 def _read(parser, what):
@@ -113,23 +112,74 @@ def _read(parser, what):
 
 
 # ------------------------------------------------------------------ short-selling turnover (AAStocks)
-_AS_AT = re.compile(r"Short Selling Data as at\s+(\d{4})/(\d{2})/(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?")
+HEADING = "Historical Short Selling Data"   # the table's heading; it is there for a stock that has no rows too
+LAST_TITLE = "SSR 5-day SMA"                # the last of its column titles: the rows follow it
+NO_ROWS = "No related information"          # what stands in for the rows of a stock that has none
+FOOTNOTE = "(1) Quote is delayed"           # the first of the notes under the table
+_AS_AT = re.compile(r"Short Selling Data as at\s+(\d{4})/(\d{2})/(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)")
 # 12/22 100.800 -1.800 -1.754% 761.46K 78.18M 344.61M 0.244% 22.687% 29.326% 27.967%
-# date, price, change, change %, short volume, short turnover, turnover, % of the market's short selling, SSR, 3-day SMA, 5-day SMA
-_ROW = re.compile(r"(\d{2})/(\d{2}) ([\d.]+) ([+-][\d.]+) ([+-][\d.]+)% ([\d.]+[KM]?) ([\d.]+[KM]?) ([\d.]+[KM]?) "
-                  r"([\d.]+)% ([\d.]+)% ([\d.]+)% ([\d.]+)%")
+# 12/23 70.950 +2.600 +3.804% 6.75M 480.45M 2.82B 1.528% 17.048% 18.307% 21.601%
+# 12/09 85.800 0.000 0.000% 10.02M 855.77M 3.39B 2.240% 25.234% 25.370% 26.072%
+# date, price, change, change %, short volume, short turnover, turnover, % of the market's short selling, SSR,
+# 3-day SMA, 5-day SMA. Amounts are in thousands, millions or billions; a day on which the price did not move
+# carries no sign.
+_ROW_START = re.compile(r"(?<![\d/])(\d{2})/(\d{2}) ")   # a row's date, not the end of a 2026/12/23
+_AMOUNT = r"[\d.]+[KMB]?"
+_ROW = re.compile(r"(?<![\d/])(\d{2})/(\d{2}) ([\d.]+) ([+-]?[\d.]+) ([+-]?[\d.]+)% (" + _AMOUNT + r") (" + _AMOUNT
+                  + r") (" + _AMOUNT + r") ([\d.]+)% ([\d.]+)% ([\d.]+)% ([\d.]+)%")
 
 
-def parse_short_selling(page):
-    """The last 15 trading days of one stock; None when the page has no such table."""
+_TITLE = re.compile(r"(?is)<title>(.*?)</title>")
+
+
+def _page_shape(page):
+    """What a page looks like when nothing could be read from it: its size and its title, for the log."""
+    text = str(page or "")
+    title = _TITLE.search(text)
+    shown = _text(title.group(1))[:60] if title else _text(text)[:60]
+    return f"page of {len(text)} characters, title {shown!r}"
+
+
+def parse_short_selling(page, today=None):
+    """The last 15 trading days of one stock; None when the page says the stock has none. A row that is not in
+    a known shape is a parse error, never a day left out: on 2026-12-23 rows with a turnover in billions and
+    rows of an unchanged price were both dropped without a word. `today` (a date in Hong Kong) is what the
+    rows' year is taken from when the page does not say when it was made."""
     text = _text(page)
-    as_at, start = _AS_AT.search(text), text.find("Historical Short Selling Data")
-    if not as_at or start < 0:
+    heading = text.find(HEADING)
+    if heading < 0:
+        raise SourceError("parse", "no short-selling table on the page: " + _page_shape(page))
+    titles = text.find(LAST_TITLE, heading)
+    if titles < 0:
+        raise SourceError("parse", "the table's column titles are not in a known shape: " + _page_shape(page))
+    as_at = _AS_AT.search(text, titles)
+    footnote = text.find(FOOTNOTE, titles)
+    end = min(footnote if footnote >= 0 else len(text), as_at.start() if as_at else len(text))
+    first = titles + len(LAST_TITLE)
+    if NO_ROWS in text[first:end]:
         return None
-    year, month = int(as_at.group(1)), int(as_at.group(2))
-    end = text.find("Short Selling Data as at", start)
+    rows, pos = [], first
+    while True:
+        found = _ROW_START.search(text, pos, end)
+        if found is None:
+            break
+        match = _ROW.match(text, found.start(), end)
+        if match is None:
+            raise SourceError("parse", "a row of the short-selling table is not in a known shape: "
+                                      + text[found.start():found.start() + 90])
+        rows.append(match)
+        pos = match.end()
+    if not rows:
+        raise SourceError("parse", "no row of the short-selling table is in a known shape: " + text[first:first + 90])
+    today = today or datetime.now(ZoneInfo("Asia/Hong_Kong")).date()
+    if as_at:
+        year, month, day = int(as_at.group(1)), int(as_at.group(2)), as_at.group(3)
+        as_of = f"{year:04d}-{month:02d}-{day}"
+        clock = f"T{as_at.group(4)}:{as_at.group(5)}" + (f":{as_at.group(6)}" if as_at.group(6) else "") if as_at.group(4) else ""
+    else:
+        year, month, as_of, clock = today.year, today.month, None, ""
     history, ma3 = [], None
-    for match in _ROW.finditer(text[start:end if end > start else len(text)]):
+    for match in rows:
         row_month = int(match.group(1))
         if ma3 is None:
             ma3 = float(match.group(11))
@@ -138,22 +188,21 @@ def parse_short_selling(page):
         history.append({"date": f"{row_year:04d}-{match.group(1)}-{match.group(2)}", "price": float(match.group(3)),
                         "change_pct": float(match.group(5)), "ssr": float(match.group(10)), "ma5": float(match.group(12)),
                         "short_turnover": _amount(match.group(7)), "turnover": _amount(match.group(8))})
-    if not history:
-        return None
     latest = history[0]
-    clock = f"T{as_at.group(4)}:{as_at.group(5)}" + (f":{as_at.group(6)}" if as_at.group(6) else "") if as_at.group(4) else ""
     # During the HK session the page already carries today's row, with half a day of turnover in it.
-    return {"as_of": f"{year:04d}-{month:02d}-{as_at.group(3)}", "as_at": f"{year:04d}-{month:02d}-{as_at.group(3)}{clock}" or None,
-            "ssr": latest["ssr"], "prev": history[1]["ssr"],
+    return {"as_of": as_of or latest["date"], "as_at": f"{as_of}{clock}" if as_of and clock else None,
+            "ssr": latest["ssr"], "prev": history[1]["ssr"] if len(history) > 1 else None,
             "ma3": ma3, "ma5": latest["ma5"], "short_turnover": latest["short_turnover"], "turnover": latest["turnover"],
             "history": history}
 
 
 def fetch_short_selling(hk_code, get=None, timeout=DEFAULT_TIMEOUT):
-    page = (get or http_get)(AASTOCKS_URL.format(code=hk_code), timeout)
+    """AAStocks' page for one stock."""
+    get = get or http_get
+    page = get(AASTOCKS_URL.format(code=hk_code), timeout)
     data = _read(lambda: parse_short_selling(page), "AAStocks page")
-    if not data:
-        raise SourceError("empty", "no short-selling table for this stock")
+    if data is None:
+        raise SourceError("empty", "AAStocks says this stock has no short-selling data: " + _page_shape(page))
     return data
 
 
