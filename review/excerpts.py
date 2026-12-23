@@ -9,6 +9,7 @@ import re
 NEWS_LIMIT = 1500
 PACK_LIMIT = 600
 FUNDAMENTAL_LIMIT = 3000   # 800 cut the fundamentals inside revenue_yoy in run 38 (2026-12-22)
+HK_LIMIT = 1200            # the HK data text is about 500 characters; the limit only guards against growth
 LONG_ENOUGH_BARS = 130     # MA60 and a 60-day change or drawdown all fit inside this many bars
 MISSING = "缺失"
 _ITEM = re.compile(r"^\s*\d+\.\s", re.M)
@@ -74,7 +75,7 @@ def conclusion_excerpt(result):
     ])
 
 
-def data_excerpt(context, news_context, pack_summary):
+def data_excerpt(context, news_context, pack_summary, hk_block=""):
     """The numbers behind the primary analysis: what it was given, not what it wrote."""
     context = _mapping(context)
     trend = _mapping(context.get("trend_analysis"))
@@ -91,6 +92,7 @@ def data_excerpt(context, news_context, pack_summary):
         ("大盘环境", compact(context.get("daily_market_context"), 400)),
         ("新闻情报", truncate(news_context, NEWS_LIMIT) or MISSING),
         ("数据块状态", truncate(pack_summary, PACK_LIMIT) or MISSING),
+        ("港股扩展数据", truncate(hk_block, HK_LIMIT) or MISSING),
     ])
 
 
@@ -111,7 +113,7 @@ def value_excerpt(context):
     ])
 
 
-def event_excerpt(context, news_context, evidence):
+def event_excerpt(context, news_context, evidence, hk_block=""):
     """News, flows and market background for the second perspective analyst."""
     context = _mapping(context)
     flow_tools = ("capital_flow", "sector", "market_indices")
@@ -123,6 +125,7 @@ def event_excerpt(context, news_context, evidence):
         ("大盘环境", compact(context.get("daily_market_context"), 500)),
         ("市场阶段", compact(context.get("market_phase_context"), 300)),
         ("资金流", compact(context.get("capital_flow"), 300)),
+        ("港股扩展数据", truncate(hk_block, HK_LIMIT) or MISSING),
         ("当前价", compact(realtime_price(context), 50)),
     ])
 
@@ -141,7 +144,7 @@ def _kline_line(quant):
     return f"K线：{count} 根{note}"
 
 
-def known_data_inventory(context, news_context):
+def known_data_inventory(context, news_context, hk_data=False):
     """What the primary analysis already had, so the evidence gatherer looks elsewhere."""
     context = _mapping(context)
     today = _mapping(context.get("today"))
@@ -160,4 +163,5 @@ def known_data_inventory(context, news_context):
         f"资金流：{yes(context.get('capital_flow'))}",
         f"估值与财务数据：{yes(context.get('fundamental_context'))}",
         f"新闻情报：{len(_ITEM.findall(news))} 条",
+        f"港股扩展数据（卖空、港股通、美股对应）：{yes(hk_data)}",
     ])
