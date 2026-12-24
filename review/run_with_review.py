@@ -2,7 +2,11 @@
 original entry unchanged.
 
 Its own status lines are printed rather than logged: at this point the project has not set up its logging
-yet, and INFO records would be dropped. The per-role and per-stock lines come later, through `review.hook`."""
+yet, and INFO records would be dropped. The per-role and per-stock lines come later, through `review.hook`.
+
+One thing here is not the review layer's: before the project is imported, `review.netguard` gives the data
+requests it makes without a timeout one, so that a request whose server stops answering cannot cost the run
+a stock (run 44). It goes with the switches: `REVIEW_MODE=off` leaves it out too."""
 
 import os
 import runpy
@@ -40,13 +44,14 @@ def prepare(root, env=None):
     root = os.path.abspath(root)
     if root not in sys.path:
         sys.path.insert(0, root)
-    from review import hook, roles
+    from review import hook, netguard, roles
     from review.config import load_config
     config = load_config(env)
     lines = ["[Review] {}".format(text) for text in config.warnings]
     if config.mode == "off":
         lines.append("[Review] disabled by REVIEW_MODE")
         return lines
+    lines.append(netguard.install())   # before the project is imported: no data request may start without it
     cap_line, set_here = _lift_output_cap(os.environ, roles.MAX_TOKENS)   # before the project is imported
     if hook.install(config):
         if cap_line:
