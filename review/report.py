@@ -16,9 +16,9 @@ NOT_FINISHED = "复核未完成"
 HK_MODE_LABELS = {"off": "不取", "log": "仅记录", "inject": "已注入"}
 HK_STATUS_LABELS = {"ok": "完成", "timeout": "超时", "http": "请求失败", "parse": "解析失败", "empty": "没有数据",
                     "no_time": "时间不够", "not_configured": "未配置", "error": "出错"}
-HK_NAMES = {"short": "卖空成交", "connect": "港股通持股", "sfc": "淡仓申报", "us": "美股对应"}
+HK_NAMES = {"short": "卖空成交", "connect": "港股通持股", "sfc": "淡仓申报", "us": "美股对应", "overnight": "隔夜参照"}
 HK_SOURCES = {"eastmoney": "东方财富", "hkex": "港交所 CCASS", "tencent": "腾讯", "yahoo": "Yahoo",
-              "short": "AAStocks", "sfc": "香港证监会"}
+              "short": "AAStocks", "sfc": "香港证监会", "overnight": "腾讯"}
 
 
 def outcome_label(decision, mode):
@@ -130,7 +130,7 @@ def _hk_lines(hk):
     given (or, in `log` mode, were not)."""
     lines = ["**港股扩展数据**（{} · 取数 {:.1f} 秒）".format(HK_MODE_LABELS.get(hk.get("mode"), hk.get("mode")),
                                                          hk.get("elapsed_s") or 0)]
-    for name in ("short", "connect", "sfc", "us"):
+    for name in ("short", "connect", "sfc", "us", "overnight"):
         section = (hk.get("sections") or {}).get(name)
         if not section:
             continue
@@ -146,12 +146,39 @@ def _hk_lines(hk):
             why = HK_STATUS_LABELS.get(status, status)
             detail = "：{}".format(section["detail"]) if section.get("detail") and status != "no_time" else ""
             lines.append("- {}：缺失（{}{}）".format(HK_NAMES[name], why, detail))
+    lines += _history_lines((hk.get("sections") or {}).get("sfc") or {}, (hk.get("sections") or {}).get("us") or {})
     if hk.get("flags"):
         lines.append("- 代码标记：" + "；".join(hk["flags"]))
     if hk.get("text"):
         lines += ["", "```", hk["text"], "```"]
         if hk.get("mode") == "log":
             lines += ["", "（仅记录：这段文字没有给任何模型看）"]
+    return lines
+
+
+def _signed(value):
+    return "{:+.2f}".format(value)
+
+
+def _history_lines(sfc, us):
+    """How the two histories went, one line each when they were asked for: the weeks of declared short positions
+    behind the previous one, and the closes of both listings."""
+    lines = []
+    series = sfc.get("series")
+    if series:
+        if series.get("points"):
+            how = {"timeout": "超时", "no_time": "时间不够"}.get(series.get("status"), "到 {}".format(series.get("oldest") or "未知"))
+            lines.append("- 淡仓申报历史：{} 期（{}，{:.1f} 秒）".format(series["points"], how, series.get("elapsed_s") or 0))
+        else:
+            lines.append("- 淡仓申报历史：缺失（{}）".format(HK_STATUS_LABELS.get(series.get("status"), series.get("status"))))
+    history = us.get("history")
+    if history:
+        if history.get("status") == "ok":
+            lines.append("- 两地日 K：近 {} 日折溢价均值 {}%，区间 {}%–{}%（腾讯日 K，{:.1f} 秒）".format(
+                history.get("days"), _signed(history.get("mean", 0)), _signed(history.get("low", 0)),
+                _signed(history.get("high", 0)), us.get("history_elapsed_s") or 0))
+        else:
+            lines.append("- 两地日 K：缺失（{}）".format(HK_STATUS_LABELS.get(history.get("status"), history.get("status"))))
     return lines
 
 
