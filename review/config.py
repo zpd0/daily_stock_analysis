@@ -24,6 +24,7 @@ class ReviewConfig:
     backfill_history: bool = False # True: fetch long K-line history before the primary analysis runs
     hk_data: str = "off"           # one of HK_MODES
     dual_listings: Tuple[Tuple[str, str, Optional[int]], ...] = ()   # (HK code, US ticker, ADS ratio or None)
+    hk_history: bool = True        # True: also ask for the history behind the HK data (extra requests, each on a budget)
     warnings: Tuple[str, ...] = ()
 
 
@@ -93,5 +94,6 @@ def load_config(env: Mapping[str, str] = None) -> ReviewConfig:
         backfill_history=_opt_bool(env.get("REVIEW_BACKFILL_HISTORY"), "REVIEW_BACKFILL_HISTORY", False, warnings),
         hk_data=hk_data or "off",
         dual_listings=dual_listings,
+        hk_history=_opt_bool(env.get("REVIEW_HK_HISTORY"), "REVIEW_HK_HISTORY", True, warnings),
         warnings=tuple(warnings),
     )
