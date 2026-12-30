@@ -57,9 +57,10 @@ def prepare(root, env=None):
         if cap_line:
             lines.append(cap_line)
         lines.append("[Review] hook installed (mode={} perspectives={} evidence_steps={} budget={}s "
-                     "devil_on_watch={} backfill_history={} hk_data={})".format(
+                     "devil_on_watch={} backfill_history={} hk_data={} hk_history={})".format(
                          config.mode, config.perspectives, config.evidence_steps, config.budget_seconds,
-                         str(config.devil_on_watch).lower(), str(config.backfill_history).lower(), config.hk_data))
+                         str(config.devil_on_watch).lower(), str(config.backfill_history).lower(), config.hk_data,
+                         str(config.hk_history).lower()))
     else:
         if set_here:
             del os.environ[CAP_VARIABLE]   # nothing is going to ask for the limit
