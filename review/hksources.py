@@ -26,8 +26,11 @@ CCASS_TIMEOUT = 20            # the CCASS form and result took 12 s each from Ch
 KINDS = ("timeout", "http", "parse", "empty", "error")
 
 AASTOCKS_URL = "https://www.aastocks.com/en/stocks/market/shortselling/stock-short-selling-ratio.aspx?symbol={code}"
+# 500 rows are two per trading day for a year, the last of them holding the day's close; the six columns are 77 KB
+# where all of them are 373. The first version read 14 rows: a week.
+EASTMONEY_COLUMNS = "TRADE_DATE,HOLD_SHARES,HOLD_SHARES_CHANGE,HOLD_SHARES_RATIO,CLOSE_PRICE,MUTUAL_TYPE"
 EASTMONEY_URL = ("https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_MUTUAL_STOCK_HOLDRANKS"
-                 "&columns=ALL&filter=(SECURITY_CODE%3D%22{code}%22)&pageNumber=1&pageSize=14"
+                 "&columns=" + EASTMONEY_COLUMNS + "&filter=(SECURITY_CODE%3D%22{code}%22)&pageNumber=1&pageSize=500"
                  "&sortColumns=HOLD_DATE&sortTypes=-1&source=WEB&client=WEB")
 EASTMONEY_HEADERS = {"Referer": "https://data.eastmoney.com/"}
 CCASS_URL = "https://www3.hkexnews.hk/sdw/search/searchsdw.aspx"
@@ -261,7 +264,8 @@ def parse_eastmoney_json(text):
     for row in rows:
         try:
             item = {"date": str(row["TRADE_DATE"])[:10], "shares": int(row["HOLD_SHARES"]),
-                    "ratio": float(row["HOLD_SHARES_RATIO"]), "change": int(row.get("HOLD_SHARES_CHANGE") or 0)}
+                    "ratio": float(row["HOLD_SHARES_RATIO"]), "change": int(row.get("HOLD_SHARES_CHANGE") or 0),
+                    "close": _number(row.get("CLOSE_PRICE"))}
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         if item["date"] not in best or item["shares"] > best[item["date"]]["shares"]:
@@ -360,16 +364,62 @@ def parse_tencent_quotes(text):
     return {name: body.split("~") for name, body in re.findall(r'v_(\w+)="([^"]*)"', str(text or ""))}
 
 
+_STAMP = re.compile(r"(\d{4})[-/](\d{2})[-/](\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?")
+
+
+def _stamp(when):
+    """A quote's time stamp in the market's own clock (Tencent writes US ones with dashes, HK ones with slashes)
+    as ISO text, or None when there is none."""
+    match = _STAMP.search(str(when or ""))
+    if not match:
+        return None
+    seconds = ":" + match.group(6) if match.group(6) else ""
+    return "{}-{}-{}T{}:{}{}".format(match.group(1), match.group(2), match.group(3), match.group(4), match.group(5), seconds)
+
+
+def _early_close(day, market):
+    """A half trading day. HK has no afternoon session on the eves of Christmas, New Year and Lunar New Year and
+    closes at noon; the US market closes at 13:00 on the day after Thanksgiving, on Christmas Eve and on 3 July,
+    the last two only when they are Monday to Thursday (a Saturday holiday shuts the Friday before it all day).
+    An eve that falls on a weekend is not marked: the exchange's page does not say what the Friday before it does."""
+    if day is None or day.weekday() >= 5:
+        return False
+    if market == "hk":
+        return (day.month, day.day) in ((12, 24), (12, 31)) or day in LNY_EVES
+    if (day.month, day.day) in ((12, 24), (7, 3)):
+        return day.weekday() <= 3
+    return day.month == 11 and day.day == _fourth_thursday(day.year) + 1
+
+
+LNY_EVES = (date(2026, 2, 16), date(2027, 2, 5), date(2028, 1, 25), date(2029, 2, 12),   # 2030's is a Saturday
+            date(2031, 1, 22), date(2032, 2, 10))                                             # extend before 2033
+
+
+def _fourth_thursday(year):
+    """The day of November on which the fourth Thursday falls: between the 22nd and the 28th."""
+    return next(day for day in range(22, 29) if date(year, 11, day).weekday() == 3)
+
+
+def _day(when):
+    match = _STAMP.search(str(when or ""))
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+    except ValueError:
+        return None
+
+
 def _session(when, market):
     """close, intraday or outside, read from the quote's own time stamp (the market's local clock)."""
-    match = re.search(r"(\d{4})[-/](\d{2})[-/](\d{2}) (\d{2}):(\d{2})", when or "")
+    match = _STAMP.search(str(when or ""))
     if not match:
         return "unknown"
     minutes = int(match.group(4)) * 60 + int(match.group(5))
+    day = _day(when)
     if market == "hk":
-        # Trading ends at 16:00; the closing auction that follows (to 16:10) ends in the closing price.
-        return "intraday" if 9 * 60 + 30 <= minutes < 16 * 60 else "close"
-    if minutes >= 16 * 60:
+        # Trading ends at 16:00, at noon on a half day; the closing auction that follows (to 16:10) ends in the close.
+        return "intraday" if 9 * 60 + 30 <= minutes < (12 * 60 if _early_close(day, "hk") else 16 * 60) else "close"
+    closing = 13 * 60 if _early_close(day, "us") else 16 * 60
+    if minutes >= closing:
         return "close"
     return "intraday" if 9 * 60 + 30 <= minutes < 16 * 60 else "outside"
 
@@ -385,13 +435,18 @@ def parse_us_counterpart(quotes, ticker, hk_code, ratio=None):
     hk = quotes.get("hk" + hk_code) or []
     usd, hkd = quotes.get("whUSDCNY") or [], quotes.get("whHKDCNY") or []
     rate = _number(usd[3]) / _number(hkd[3]) if len(usd) > 3 and len(hkd) > 3 and _number(hkd[3]) else None
+    # The US record spells the ticker the way the kline endpoint needs it (BILI.OQ); before the open the HK price
+    # is the previous close, which is why both are read.
     return {"source": "tencent", "price": float(us[3]), "previous_close": float(us[4]),
             "change_pct": _number(us[32]) if len(us) > 32 else None,
             "quoted_at": f"{when[:10]}T{when[11:19]}" if when else None, "session": _session(when, "us"),
             "ratio": quoted_ratio or (int(ratio) if ratio else None),
             "ratio_from": "quote" if quoted_ratio else ("config" if ratio else None),
+            "symbol": str(us[2]) if len(us) > 2 and us[2] else None,
             "hk_close": float(hk[3]) if len(hk) > 3 and _number(hk[3]) else None,
+            "hk_prev_close": float(hk[4]) if len(hk) > 4 and _number(hk[4]) else None,
             "hk_session": _session(hk[30] if len(hk) > 30 else "", "hk"),
+            "hk_quoted_at": _stamp(hk[30] if len(hk) > 30 else ""),
             "usd_hkd": rate if rate and 5 <= rate <= 10 else None}
 
 
@@ -428,3 +483,60 @@ def fetch_us_counterpart(hk_code, ticker, get=None, timeout=DEFAULT_TIMEOUT, rat
             return yahoo_counterpart(ticker, hk_code, ratio, first)
         except SourceError as second:
             raise SourceError(first.kind, f"tencent: {first.kind}; yahoo: {second.detail}") from None
+
+
+# ------------------------------------------------------------------ the overnight reference (Tencent)
+SECTOR_URL = "https://qt.gtimg.cn/q=usKWEB,usIXIC"
+
+
+def parse_sector(quotes):
+    """The China-internet ETF and the Nasdaq index out of Tencent's two records: what they did in their last
+    session, which is the night HK was closed."""
+    out = {}
+    for key, name in (("KWEB", "kweb"), ("IXIC", "ixic")):
+        fields = quotes.get("us" + key) or []
+        price, previous = _number(fields[3]) if len(fields) > 3 else None, _number(fields[4]) if len(fields) > 4 else None
+        when = fields[30] if len(fields) > 30 else ""
+        if price is None or not previous:
+            raise SourceError("empty", f"no quote for {key}")
+        out[name] = {"price": price, "previous_close": previous,
+                     "change_pct": _number(fields[32]) if len(fields) > 32 else None,
+                     "quoted_at": _stamp(when), "session": _session(when, "us")}
+    return out
+
+
+def fetch_sector(get=None, timeout=DEFAULT_TIMEOUT):
+    """One request for both. Every HK stock gets it, listed in the US or not: for the others it is the sector's
+    night, not their own."""
+    return _read(lambda: parse_sector(parse_tencent_quotes((get or http_get)(SECTOR_URL, timeout))), "Tencent quotes")
+
+
+# ------------------------------------------------------------------ the closes of both listings (Tencent)
+KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,20,qfq"
+
+
+def parse_kline(text, symbol):
+    """{date: close} of the last twenty sessions. A row is date, open, close, high, low, volume."""
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        raise SourceError("parse", "not JSON") from None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    rows = next((value for key, value in (data.get(symbol) or {}).items() if "day" in key and isinstance(value, list)),
+                None) if isinstance(data, dict) else None
+    if not rows:
+        raise SourceError("empty", f"no rows for {symbol}")
+    closes = {}
+    for row in rows:
+        try:
+            closes[str(row[0])[:10]] = float(row[2])
+        except (IndexError, TypeError, ValueError):
+            continue
+    if not closes:
+        raise SourceError("parse", f"no row of {symbol} has a date and a close")
+    return closes
+
+
+def fetch_daily_closes(symbol, get=None, timeout=DEFAULT_TIMEOUT):
+    """The closes behind a premium history: `usBILI.OQ`, the quote's own spelling of a US ticker, or `hk09626`."""
+    return _read(lambda: parse_kline((get or http_get)(KLINE_URL.format(symbol=symbol), timeout), symbol), "Tencent kline")
