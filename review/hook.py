@@ -165,9 +165,9 @@ def install(config, upstream=None):
     pipeline_cls.analyze_stock = _review(pipeline_cls.analyze_stock, up, state)
     analyzer_cls.analyze = _observe(analyzer_cls.analyze, state)
     logger.info("%shook installed (mode=%s perspectives=%d evidence_steps=%d budget=%ds devil_on_watch=%s "
-                "backfill_history=%s hk_data=%s)", LOG, config.mode, config.perspectives, config.evidence_steps,
-                config.budget_seconds, str(config.devil_on_watch).lower(), str(config.backfill_history).lower(),
-                config.hk_data)
+                "backfill_history=%s hk_data=%s hk_history=%s)", LOG, config.mode, config.perspectives,
+                config.evidence_steps, config.budget_seconds, str(config.devil_on_watch).lower(),
+                str(config.backfill_history).lower(), config.hk_data, str(config.hk_history).lower())
     return True
 
 
@@ -257,8 +257,10 @@ def _hk_data(up, pipeline, state, code):
     for name in hkdata.ORDER:
         section = hk.sections.get(name)
         if section:
-            slots.append("{}={}{}".format(name, section["status"], "({:.1f}s)".format(section["elapsed_s"])
-                                           if section["status"] not in ("not_configured", "no_time") else ""))
+            parts = ["{:.1f}s".format(section["elapsed_s"])] if section["status"] not in ("not_configured", "no_time") else []
+            parts.append(section.get("note") or "")   # what the extra requests came to: 历史9期, 日K15日
+            slots.append("{}={}{}".format(name, section["status"], "({})".format(",".join(part for part in parts if part))
+                                          if any(parts) else ""))
     logger.info("%s%s hk_data mode=%s %s flags=%d elapsed=%.1fs", LOG, code, hk.mode, " ".join(slots),
                 len(hk.flags), hk.elapsed_s)
     return hk
@@ -330,6 +332,9 @@ def review_stock(up, pipeline, state, code, report_type, result, started, hk=Non
         return result
     config, review_started = state.config, now()
     hk_block = hk.text if hk is not None and config.hk_data == "inject" else ""   # what the roles may see
+    # The devil's advocate and the event perspective read it against the clock: they get the flags first, so
+    # that a cut at the limit never drops them.
+    role_block = hkdata.for_roles(hk) if hk_block else ""
     deadline = review_started + config.budget_seconds
     per_stock = _per_stock_timeout(pipeline)
     if per_stock:
@@ -354,7 +359,7 @@ def review_stock(up, pipeline, state, code, report_type, result, started, hk=Non
         _ensure_history(pipeline, code)
         outcome = _run(state, code, deadline, roles.EVIDENCE, lambda timeout: roles.run_evidence(
             deps, code=code, stock_name=stock_name, price=price, conclusion=conclusion,
-            inventory=excerpts.known_data_inventory(context, news, hk_data=bool(hk_block)), steps=config.evidence_steps,
+            inventory=excerpts.known_data_inventory(context, news, hk_data=bool(hk_block), hk_block=hk_block), steps=config.evidence_steps,
             timeout=timeout, clock=now, market=_market(up, code)))
         outcomes[roles.EVIDENCE] = outcome
         if outcome.status == roles.OK:
@@ -365,12 +370,12 @@ def review_stock(up, pipeline, state, code, report_type, result, started, hk=Non
     else:
         devil = outcomes[roles.DEVIL] = _run(state, code, deadline, roles.DEVIL, lambda timeout: roles.run_devil(
             deps, code=code, stock_name=stock_name, conclusion=conclusion,
-            data=excerpts.data_excerpt(context, news, note.get("pack_summary"), hk_block), evidence=evidence_items,
+            data=excerpts.data_excerpt(context, news, note.get("pack_summary"), role_block), evidence=evidence_items,
             plan_check=plan_check["flags"], timeout=timeout, clock=now))
     perspectives: List[Tuple[str, Dict[str, Any]]] = []
     for index, (name, lens) in enumerate(roles.PERSPECTIVES[:config.perspectives]):
         material = (excerpts.value_excerpt(context) if index == 0
-                    else excerpts.event_excerpt(context, news, evidence_items, hk_block))
+                    else excerpts.event_excerpt(context, news, evidence_items, role_block))
         outcome = _run(state, code, deadline, name, lambda timeout, name=name, lens=lens, material=material:
                        roles.run_perspective(deps, name, lens, code=code, stock_name=stock_name, material=material,
                                              timeout=timeout, clock=now))
