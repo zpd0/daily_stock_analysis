@@ -9,7 +9,7 @@ import re
 NEWS_LIMIT = 1500
 PACK_LIMIT = 600
 FUNDAMENTAL_LIMIT = 3000   # 800 cut the fundamentals inside revenue_yoy in run 38 (2026-12-22)
-HK_LIMIT = 1200            # the HK data text is about 500 characters; the limit only guards against growth
+HK_LIMIT = 1600            # the HK data text is about 700 characters; the limit only guards against growth
 LONG_ENOUGH_BARS = 130     # MA60 and a 60-day change or drawdown all fit inside this many bars
 MISSING = "缺失"
 _ITEM = re.compile(r"^\s*\d+\.\s", re.M)
@@ -144,8 +144,12 @@ def _kline_line(quant):
     return f"K线：{count} 根{note}"
 
 
-def known_data_inventory(context, news_context, hk_data=False):
-    """What the primary analysis already had, so the evidence gatherer looks elsewhere."""
+HK_TEXT_LEAD = "港股扩展数据原文（主分析已经拿到；主分析引用的数字以它为准，不必重新取数）："
+
+
+def known_data_inventory(context, news_context, hk_data=False, hk_block=""):
+    """What the primary analysis already had, so the evidence gatherer looks elsewhere. The HK data it is also
+    given as text, when there is any: it is what the primary quoted, and the gatherer has no tool for it."""
     context = _mapping(context)
     today = _mapping(context.get("today"))
     quant = _mapping(_mapping(context.get("trend_analysis")).get("quant_factors"))
@@ -154,7 +158,7 @@ def known_data_inventory(context, news_context, hk_data=False):
     def yes(present):
         return "有" if present else "无"
 
-    return "\n".join([
+    lines = [
         f"分析日期：{today.get('date') or context.get('date') or '未知'}",
         _kline_line(quant),
         f"实时行情：{yes(context.get('realtime'))}",
@@ -164,4 +168,7 @@ def known_data_inventory(context, news_context, hk_data=False):
         f"估值与财务数据：{yes(context.get('fundamental_context'))}",
         f"新闻情报：{len(_ITEM.findall(news))} 条",
         f"港股扩展数据（卖空、港股通、美股对应）：{yes(hk_data)}",
-    ])
+    ]
+    if hk_block:
+        lines.append(HK_TEXT_LEAD + "\n" + truncate(hk_block, HK_LIMIT))
+    return "\n".join(lines)
